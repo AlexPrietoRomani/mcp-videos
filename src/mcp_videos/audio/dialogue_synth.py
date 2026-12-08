@@ -34,6 +34,7 @@ from mcp_videos.db.connection import DatabaseManager
 from mcp_videos.db.repositories import DialogueRepository, VoiceRepository, replace_project_dialogue
 
 ProviderFactory = Callable[[VoiceProfile, AppSettings], TTSProvider]
+MASTER_CONCAT_TOLERANCE_MS = 100
 
 
 class DialogueSynthesisError(ValueError):
@@ -350,7 +351,19 @@ class DialogueSynthesizer:
                 [line.pause_after_ms for line in lines],
             )
             master_duration_ms = get_wav_duration_ms(staged_master)
-            total_duration_ms = max(master_duration_ms, cursor_ms)
+            # El master en disco debe cuadrar con la suma de lineas+pausas:
+            # un desajuste mayor que la tolerancia de redondeo indicaria una
+            # cola truncada o extendida, y publicar con max() la enmascararia
+            # (escenas/frames desincronizados del audio real). Se aborta sin
+            # publicar nada en lugar de recortar la narracion en silencio.
+            drift_ms = abs(master_duration_ms - cursor_ms)
+            if drift_ms > MASTER_CONCAT_TOLERANCE_MS:
+                raise DialogueSynthesisError(
+                    "dialogue_master.wav no cuadra con las lineas sintetizadas: "
+                    f"master={master_duration_ms} ms, esperado={cursor_ms} ms "
+                    f"(desviacion {drift_ms} ms > {MASTER_CONCAT_TOLERANCE_MS} ms)"
+                )
+            total_duration_ms = cursor_ms
 
             master_path = self.workspace.dialogue_master_path(project_id)
             master_relative_path = self.workspace.relative_project_path(project_id, master_path)

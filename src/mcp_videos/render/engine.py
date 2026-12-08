@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import threading
 import time
+import wave
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -103,9 +104,8 @@ class RenderOptions:
             raise ValueError("image_format debe ser 'png' o 'jpeg'")
         if isinstance(self.jpeg_quality, bool) or not (1 <= int(self.jpeg_quality) <= 100):
             raise ValueError("jpeg_quality debe estar entre 1 y 100")
-        if (
-            isinstance(self.parallel_workers, bool)
-            or not (1 <= int(self.parallel_workers) <= MAX_PARALLEL_WORKERS)
+        if isinstance(self.parallel_workers, bool) or not (
+            1 <= int(self.parallel_workers) <= MAX_PARALLEL_WORKERS
         ):
             raise ValueError(f"parallel_workers debe estar entre 1 y {MAX_PARALLEL_WORKERS}")
         if float(self.progress_interval_s) < 0:
@@ -226,13 +226,17 @@ def scene_frame_ranges(
     for frame_index in range(total_frames):
         time_ms = frame_to_time_ms(frame_index, project.fps)
         while scene_position + 1 < len(scenes) and time_ms >= scenes[scene_position].end_ms:
-            ranges.append(
-                (scenes[scene_position], range_start, frame_index)
-            )
+            ranges.append((scenes[scene_position], range_start, frame_index))
             scene_position += 1
             range_start = frame_index
         scene = scenes[scene_position]
-        if not scene.start_ms <= time_ms < scene.end_ms:
+        is_last_scene = scene_position == len(scenes) - 1
+        if not scene.start_ms <= time_ms < scene.end_ms and not (
+            is_last_scene and time_ms >= scene.end_ms
+        ):
+            # Solo la ultima escena puede sobrepasar su fin: absorbe los
+            # frames extra cuando el master real dura mas que el total en
+            # DB, en lugar de truncar el audio con -frames:v.
             raise RenderEngineError(
                 f"el frame {frame_index} ({time_ms} ms) queda fuera de la "
                 f"escena {scene.scene_index}"
@@ -252,6 +256,8 @@ class RenderResult:
     rendered_frames: int
     image_format: str = "png"
     parallel_workers: int = 1
+    effective_duration_ms: int | None = None
+    master_duration_ms: int | None = None
 
 
 def apply_render_mode_to_page(page: object) -> None:
@@ -614,8 +620,21 @@ class DeterministicRenderEngine:
             scenes if scenes is not None else self.scenes.list_by_project(resolved.id),
         )
         self._validate_frame_dimensions(resolved)
-        total_frames = total_frames_for_duration(resolved.total_duration_ms, resolved.fps)
         master_path = self._resolve_master_audio(resolved, master_audio_path)
+        master_duration_ms = self._measure_audio_duration_ms(master_path)
+        # La duracion efectiva sale MAX(total en DB, master real en disco):
+        # si el WAV maestro durara mas que el total persistido, derivar los
+        # frames solo de la DB haria que `-frames:v` cortara la cola del
+        # audio en el MP4. Extender frames nunca corta la narracion.
+        effective_duration_ms = max(resolved.total_duration_ms, master_duration_ms or 0)
+        if master_duration_ms is not None and master_duration_ms > resolved.total_duration_ms:
+            logger.warning(
+                "el audio maestro dura %s ms pero el proyecto registra %s ms; "
+                "se extienden los frames al master real para no cortar la cola",
+                master_duration_ms,
+                resolved.total_duration_ms,
+            )
+        total_frames = total_frames_for_duration(effective_duration_ms, resolved.fps)
         should_burn_subtitles = True if burn_subtitles is None else bool(burn_subtitles)
         if should_burn_subtitles and not _ffmpeg_supports_ass_filter(self.ffmpeg_binary):
             logger.warning(
@@ -706,6 +725,8 @@ class DeterministicRenderEngine:
                 rendered_frames=total_frames,
                 image_format=effective.image_format,
                 parallel_workers=effective.parallel_workers,
+                effective_duration_ms=effective_duration_ms,
+                master_duration_ms=master_duration_ms,
             )
         except (BrokenPipeError, OSError) as exc:
             stderr_detail = ""
@@ -826,6 +847,44 @@ class DeterministicRenderEngine:
         if not path.is_file():
             raise RenderEngineError(f"no existe el audio maestro: {path}")
         return path
+
+    @staticmethod
+    def _measure_audio_duration_ms(path: Path) -> int | None:
+        """Mide la duracion real de un WAV PCM o, via ffprobe, de otro audio."""
+        if path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(path), "rb") as handle:
+                    rate = handle.getframerate()
+                    if rate > 0:
+                        return round(handle.getnframes() * 1000.0 / rate)
+            except (wave.Error, EOFError, OSError):
+                return None
+            return None
+        ffprobe = shutil.which("ffprobe")
+        if ffprobe is None:
+            return None
+        try:
+            completed = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(path),
+                ],
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=30,
+            )
+            if completed.returncode == 0 and completed.stdout.strip():
+                return round(float(completed.stdout.strip()) * 1000.0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return None
 
     def _validate_frame_dimensions(self, project: Project) -> None:
         if project.width % 2 or project.height % 2:
@@ -1042,9 +1101,7 @@ class DeterministicRenderEngine:
                                     timeout=DEFAULT_PAGE_LOAD_TIMEOUT_MS,
                                 )
                                 self._wait_for_fonts(page)
-                                local_stats["goto_ms"] += (
-                                    time.perf_counter() - started
-                                ) * 1000.0
+                                local_stats["goto_ms"] += (time.perf_counter() - started) * 1000.0
                             except PlaywrightError as exc:
                                 raise RenderEngineError(
                                     f"no se pudo cargar la escena {scene.scene_index}: {exc}"
@@ -1052,25 +1109,24 @@ class DeterministicRenderEngine:
                             if hide_preview_overlays:
                                 self._apply_render_mode(page)
                             loaded_scene_index = scene.scene_index
-                        local_time_ms = max(0.0, time_ms - scene.start_ms)
+                        local_time_ms = min(
+                            max(0.0, time_ms - scene.start_ms),
+                            float(scene.end_ms - scene.start_ms),
+                        )
                         try:
                             started = time.perf_counter()
                             page.evaluate(
                                 "(timeMs) => window.__setFrameTime(timeMs)",
                                 local_time_ms,
                             )
-                            local_stats["evaluate_ms"] += (
-                                time.perf_counter() - started
-                            ) * 1000.0
+                            local_stats["evaluate_ms"] += (time.perf_counter() - started) * 1000.0
                             started = time.perf_counter()
                             image = self._screenshot(
                                 page,
                                 image_format=options.image_format,
                                 jpeg_quality=options.jpeg_quality,
                             )
-                            local_stats["screenshot_ms"] += (
-                                time.perf_counter() - started
-                            ) * 1000.0
+                            local_stats["screenshot_ms"] += (time.perf_counter() - started) * 1000.0
                         except PlaywrightError as exc:
                             raise RenderEngineError(
                                 f"falló la captura de la escena {scene.scene_index} "
@@ -1129,9 +1185,9 @@ class DeterministicRenderEngine:
                     started = time.perf_counter()
                     stdin.write(image)
                     stdin.flush()
-                    stats["pipe_ms"] = stats.get("pipe_ms", 0.0) + (
-                        time.perf_counter() - started
-                    ) * 1000.0
+                    stats["pipe_ms"] = (
+                        stats.get("pipe_ms", 0.0) + (time.perf_counter() - started) * 1000.0
+                    )
                 except (BrokenPipeError, OSError) as exc:
                     raise RenderEngineError(
                         "FFmpeg cerró su stdin antes de terminar la captura"
@@ -1204,7 +1260,10 @@ class DeterministicRenderEngine:
                     ):
                         scene_position += 1
                     scene = scenes[scene_position]
-                    if not scene.start_ms <= time_ms < scene.end_ms:
+                    is_last_scene = scene_position == len(scenes) - 1
+                    if not scene.start_ms <= time_ms < scene.end_ms and not (
+                        is_last_scene and time_ms >= scene.end_ms
+                    ):
                         raise RenderEngineError(
                             f"el frame {frame_index} ({time_ms} ms) queda fuera de la "
                             f"escena {scene.scene_index}"
@@ -1233,7 +1292,12 @@ class DeterministicRenderEngine:
                             self._apply_render_mode(page)
                         loaded_scene_index = scene.scene_index
 
-                    local_time_ms = max(0.0, time_ms - scene.start_ms)
+                    # Clamp al fin de la escena: los frames extra del master
+                    # mas largo que la DB sostienen el estado final.
+                    local_time_ms = min(
+                        max(0.0, time_ms - scene.start_ms),
+                        float(scene.end_ms - scene.start_ms),
+                    )
                     try:
                         started = time.perf_counter()
                         page.evaluate(

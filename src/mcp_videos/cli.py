@@ -40,9 +40,7 @@ WINDOWS_CHROME_SYSTEM_PATHS = (
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 )
 
-MAC_CHROME_SYSTEM_PATHS = (
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-)
+MAC_CHROME_SYSTEM_PATHS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",)
 
 app = typer.Typer(
     name="mcp-videos",
@@ -588,6 +586,34 @@ def preview(
         create_preview_app(),
         host=host,
         port=port or settings.preview_port,
+    )
+
+
+@app.command("warmup-whisper")
+def warmup_whisper(
+    model: str | None = typer.Option(
+        None, "--model", help="Tamano del modelo faster-whisper (defecto: settings)."
+    ),
+    compute_type: str | None = typer.Option(
+        None, "--compute-type", help="Compute type (defecto: settings, int8)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
+) -> None:
+    """Precalienta el modelo faster-whisper en la cache local (descarga si falta)."""
+    from mcp_videos.audio.aligner import warmup_whisper_model
+
+    try:
+        payload = warmup_whisper_model(model_size=model, compute_type=compute_type)
+    except Exception as error:
+        _abort(error)
+        return
+    _emit(
+        payload,
+        as_json,
+        [
+            f"faster-whisper listo: {payload['model']} ({payload['compute_type']}, "
+            f"{payload['device']}) en cache local."
+        ],
     )
 
 

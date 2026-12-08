@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -16,7 +17,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from mcp_videos.audio.ffmpeg_utils import get_wav_duration_ms, trim_silence
+from mcp_videos.audio.ffmpeg_utils import convert_to_pcm_wav, get_wav_duration_ms, trim_silence
 from mcp_videos.config import AppSettings
 from mcp_videos.core.models import DialogueLine, VoiceProfile, WordSource, WordTimestamp
 from mcp_videos.core.workspace import PathTraversalError, WorkspaceError, WorkspaceManager
@@ -235,6 +236,29 @@ def _clamp_interval(start_ms: int, end_ms: int, line: DialogueLine) -> tuple[int
     return clamped_start, clamped_end
 
 
+def _fuzzy_word_equal(script_word: str, asr_word: str) -> bool:
+    """Igualdad tolerante para fusiones del ASR (``cura`` ~ ``acura``)."""
+    if not script_word or not asr_word:
+        return False
+    if script_word == asr_word:
+        return True
+    shorter, longer = sorted((script_word, asr_word), key=len)
+    if len(shorter) >= 3 and longer.endswith(shorter) and len(longer) - len(shorter) <= 2:
+        return True
+    if min(len(script_word), len(asr_word)) >= 4:
+        return SequenceMatcher(a=script_word, b=asr_word).ratio() >= 0.78
+    return False
+
+
+def _number_canonical_match(script_word: str, asr_word: str) -> bool:
+    """Casa palabras-numerico del guion (``noventa``) con digitos ASR (``90``)."""
+    from mcp_videos.scenes.manifest import extract_spoken_numbers
+
+    script_numbers = extract_spoken_numbers(script_word)
+    asr_numbers = extract_spoken_numbers(asr_word)
+    return bool(script_numbers) and script_numbers == asr_numbers
+
+
 def _match_anchors(
     tokens: Sequence[str],
     transcribed: Sequence[TranscribedWord],
@@ -246,6 +270,56 @@ def _match_anchors(
     for block in matcher.get_matching_blocks():
         for offset in range(block.size):
             anchors[block.a + offset] = transcribed[block.b + offset]
+
+    # Paso difuso monotonico: rescata tokens que el ASR fusiona o transcribe
+    # como digitos, sin romper el orden de las anclas exactas.
+    used_asr = {
+        next(i for i, item in enumerate(transcribed) if item is word)
+        for word in anchors.values()
+    }
+    last_asr = -1
+    for script_index, script_word in enumerate(script_words):
+        if script_index in anchors:
+            last_asr = next(
+                i for i, item in enumerate(transcribed) if item is anchors[script_index]
+            )
+            continue
+        for asr_index in range(last_asr + 1, len(asr_words)):
+            if asr_index in used_asr:
+                continue
+            if script_index + 1 in anchors:
+                next_asr = next(
+                    i
+                    for i, item in enumerate(transcribed)
+                    if item is anchors[script_index + 1]
+                )
+                if asr_index >= next_asr:
+                    break
+            asr_word = asr_words[asr_index]
+            if _fuzzy_word_equal(script_word, asr_word) or _number_canonical_match(
+                script_word, asr_word
+            ):
+                anchors[script_index] = transcribed[asr_index]
+                used_asr.add(asr_index)
+                last_asr = asr_index
+                break
+
+    # Paso posicional acotado: entre dos anclas (o los bordes) con el mismo
+    # numero de tokens en guion y en ASR, el emparejamiento en orden usa los
+    # tiempos acusticos reales del intervalo en lugar de interpolar a ciegas.
+    anchor_positions = {
+        script_index: next(
+            i for i, item in enumerate(transcribed) if item is word
+        )
+        for script_index, word in anchors.items()
+    }
+    boundaries = [(-1, -1), *sorted(anchor_positions.items()), (len(script_words), len(asr_words))]
+    for (left_s, left_a), (right_s, right_a) in itertools.pairwise(boundaries):
+        run_script = list(range(left_s + 1, right_s))
+        run_asr = list(range(left_a + 1, right_a))
+        if run_script and len(run_script) == len(run_asr) and len(run_script) <= 4:
+            for script_index, asr_index in zip(run_script, run_asr, strict=True):
+                anchors[script_index] = transcribed[asr_index]
     return anchors
 
 
@@ -629,6 +703,44 @@ class WordAligner:
             )
             return audio_path, 0, None
 
+    def _load_audio_16k(self, path: Path) -> Any | None:
+        """Decodifica un WAV a float32 mono 16 kHz para faster-whisper.
+
+        Pasar la ruta a ``model.transcribe`` depende de PyAV, cuya version
+        instalada rechaza ``metadata_errors`` y haria fallar toda la
+        transcripcion (caida silenciosa a interpolado). Decodificar aqui
+        con ``wave`` (+ ffmpeg solo si hace falta remuestrear) evita esa
+        dependencia de ruta.
+        """
+        import numpy as np
+
+        source = path
+        temporary: tempfile.TemporaryDirectory | None = None
+        try:
+            with wave.open(str(source), "rb") as handle:
+                rate = handle.getframerate()
+            if rate != 16000:
+                temporary = tempfile.TemporaryDirectory(
+                    prefix="mcp-videos-16k-", dir=str(path.parent)
+                )
+                converted = Path(temporary.name) / "audio16k.wav"
+                convert_to_pcm_wav(source, converted, sample_rate=16000, channels=1)
+                source = converted
+            with wave.open(str(source), "rb") as handle:
+                channels = handle.getnchannels()
+                if handle.getsampwidth() != 2 or handle.getframerate() != 16000:
+                    return None
+                raw = handle.readframes(handle.getnframes())
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+            if channels > 1:
+                samples = samples.reshape(-1, channels).mean(axis=1)
+            return np.ascontiguousarray(samples, dtype=np.float32)
+        except Exception:
+            return None
+        finally:
+            if temporary is not None:
+                temporary.cleanup()
+
     def _transcribe_line(
         self,
         audio_path: Path,
@@ -669,11 +781,20 @@ class WordAligner:
             if model is None:
                 return None
             try:
+                decoded = self._load_audio_16k(trimmed_path)
+                audio_input: Any = decoded if decoded is not None else str(trimmed_path)
+                # El audio proviene de sintetizar exactamente este guion: usarlo
+                # como initial_prompt adapta el decodificador al vocabulario
+                # (nombres, cifras en palabras) sin inventar tiempos, que
+                # siguen saliendo del audio. Sin prompt, el ASR funde tokens
+                # («A cura» -> «acura», «noventa» -> «90») y la mayoria de
+                # palabras caeria a interpolado pese a haber audio real.
                 segments, _ = model.transcribe(
-                    str(trimmed_path),
+                    audio_input,
                     language=language,
                     word_timestamps=True,
                     vad_filter=False,
+                    initial_prompt=line.text_content,
                 )
                 words: list[TranscribedWord] = []
                 for segment in segments:
@@ -760,6 +881,39 @@ class WordAligner:
         return self.workspace.write_project_file(project_id, CUES_FILENAME, content)
 
 
+def warmup_whisper_model(
+    model_size: str | None = None,
+    compute_type: str | None = None,
+    device: str | None = None,
+    *,
+    settings: AppSettings | None = None,
+) -> dict[str, Any]:
+    """Descarga/precarga el modelo faster-whisper en la cache local de HF.
+
+    Con el modelo en disco, :class:`WordAligner` (``local_files_only=True``
+    por defecto) encuentra los pesos sin red y produce timestamps
+    acusticos reales con ``source='whisper'``.
+    """
+    from faster_whisper import WhisperModel
+
+    resolved_settings = settings or AppSettings()
+    resolved_model = model_size or resolved_settings.whisper_model_size
+    resolved_compute = compute_type or resolved_settings.whisper_compute_type
+    resolved_device = device or resolved_settings.resolved_device
+    WhisperModel(
+        resolved_model,
+        device=resolved_device,
+        compute_type=resolved_compute,
+        local_files_only=False,
+    )
+    return {
+        "model": resolved_model,
+        "compute_type": resolved_compute,
+        "device": resolved_device,
+        "loaded": True,
+    }
+
+
 def align_project(
     db: DatabaseManager,
     workspace: WorkspaceManager,
@@ -789,4 +943,5 @@ __all__ = [
     "real_word_ratio",
     "tokenize_words",
     "validate_alignment",
+    "warmup_whisper_model",
 ]

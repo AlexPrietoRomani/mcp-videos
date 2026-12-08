@@ -388,6 +388,15 @@ class ProjectOrchestrator:
         validator_kwargs: dict[str, Any] = {}
         if manifest is not None:
             validator_kwargs["manifest"] = manifest
+        # Cablear las palabras reales del rango: con manifiesto (explicito o
+        # sidecar) el validador ejecuta el chequeo de timing t-50ms/+150ms
+        # sobre [data-claim] anclado a ellas, no solo la coherencia de cifras.
+        validator_kwargs["words"] = self.dialogues.word_timestamps_in_window(
+            start_ms,
+            end_ms,
+            project_id=project_id,
+        )
+        validator_kwargs["scene_start_ms"] = start_ms
         scene = self.scene_validator.validate_and_save(
             project_id,
             scene_index,

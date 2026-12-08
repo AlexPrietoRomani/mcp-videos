@@ -837,6 +837,7 @@ class SceneValidator:
         workspace: WorkspaceManager | None = None,
         manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
         words: Sequence[object] | None = None,
+        scene_start_ms: int | None = None,
         check_iso_lines: bool | None = None,
     ) -> Scene:
         """Write a scene into its workspace, validate it and persist the result.
@@ -885,6 +886,7 @@ class SceneValidator:
                 workspace=resolved_workspace,
                 manifest=resolved_manifest,
                 words=words,
+                scene_start_ms=start_ms if scene_start_ms is None else scene_start_ms,
             )
 
         scene_path = resolved_workspace.write_scene_html(project_id, scene_index, prepared)
@@ -941,6 +943,7 @@ class SceneValidator:
         workspace: WorkspaceManager,
         manifest: SceneManifest,
         words: Sequence[object] | None,
+        scene_start_ms: int | None = None,
     ) -> Scene:
         """Valida en memoria/temporal y solo publica si el contrato pasa."""
 
@@ -957,7 +960,7 @@ class SceneValidator:
                 height=height,
                 manifest=manifest,
                 words=words,
-                scene_start_ms=start_ms,
+                scene_start_ms=start_ms if scene_start_ms is None else scene_start_ms,
             )
         except Exception as exc:
             raise ManifestValidationError(

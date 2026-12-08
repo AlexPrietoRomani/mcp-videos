@@ -110,6 +110,7 @@ class StubSceneValidator:
         self.status = status
         self.errors = list(errors or [])
         self.calls: list[tuple[str, int, int, int]] = []
+        self.kwargs_calls: list[dict[str, Any]] = []
 
     def validate_and_save(
         self,
@@ -124,10 +125,16 @@ class StubSceneValidator:
         width: int | None = None,
         height: int | None = None,
         workspace: WorkspaceManager | None = None,
+        manifest: Any = None,
+        words: Any = None,
+        scene_start_ms: int | None = None,
     ) -> Scene:
         resolved = workspace or self.workspace
         path = resolved.write_scene_html(project_id, scene_index, html_content)
         self.calls.append((project_id, scene_index, start_ms, end_ms))
+        self.kwargs_calls.append(
+            {"manifest": manifest, "words": words, "scene_start_ms": scene_start_ms}
+        )
         return self.scenes.upsert(
             Scene(
                 project_id=project_id,
@@ -335,6 +342,34 @@ class TestSceneOrchestration:
         assert payload["scenes_ready"] is True
         assert payload["project_status"] == ProjectStatus.SCENES_READY.value
         assert orchestrator.get_project(PROJECT_ID).status is ProjectStatus.SCENES_READY
+
+    def test_save_and_validate_scene_wires_words_and_scene_start(
+        self,
+        orchestrator: ProjectOrchestrator,
+    ) -> None:
+        prepare_audio(orchestrator)
+        manifest = {"say": ["frase de prueba puntual"], "steps": []}
+
+        orchestrator.save_and_validate_scene(
+            PROJECT_ID,
+            0,
+            "Hook",
+            1100,
+            TOTAL_DURATION_MS,
+            html_content="<html><body>Hook</body></html>",
+            manifest=manifest,
+        )
+
+        stub = orchestrator.scene_validator
+        assert isinstance(stub, StubSceneValidator)
+        assert len(stub.kwargs_calls) == 1
+        wired = stub.kwargs_calls[0]
+        assert wired["manifest"] == manifest
+        assert wired["scene_start_ms"] == 1100
+        words = wired["words"]
+        assert words
+        assert all(word.start_ms >= 1100 for word in words)
+        assert all(word.end_ms <= TOTAL_DURATION_MS for word in words)
 
     def test_invalid_scene_keeps_project_in_audio_ready(
         self,
