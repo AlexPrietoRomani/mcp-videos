@@ -597,8 +597,10 @@ class SceneRepository:
         scene_index: int,
         status: ValidationStatus,
         errors: Sequence[str] | None = None,
+        *,
+        html_sha256: str | None = None,
     ) -> Scene:
-        """Update the validation gate result of one scene."""
+        """Update the validation gate result of one scene (and optionally its hash)."""
 
         payload = "[]" if errors is None else json.dumps(list(errors), ensure_ascii=False)
         with self.db.transaction() as conn:
@@ -607,12 +609,14 @@ class SceneRepository:
                 UPDATE scenes
                    SET validation_status = ?,
                        validation_errors_json = ?,
+                       html_sha256 = COALESCE(?, html_sha256),
                        updated_at = ?
                  WHERE project_id = ? AND scene_index = ?
                 """,
                 (
                     ValidationStatus(status).value,
                     payload,
+                    html_sha256,
                     _utc_iso(),
                     project_id,
                     scene_index,
@@ -628,6 +632,33 @@ class SceneRepository:
             ).fetchone()
         assert row is not None
         return _scene_from_row(row)
+
+    def update_html_sha256(
+        self, project_id: str, scene_index: int, html_sha256: str
+    ) -> Scene:
+        """Persist the approved HTML digest used by the render engine gate."""
+
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE scenes SET html_sha256 = ?, updated_at = ?
+                 WHERE project_id = ? AND scene_index = ?
+                """,
+                (html_sha256, _utc_iso(), project_id, scene_index),
+            )
+            if cursor.rowcount == 0:
+                raise SceneNotFoundError(
+                    f"Escena no registrada: project_id={project_id}, scene_index={scene_index}"
+                )
+            row = conn.execute(
+                "SELECT * FROM scenes WHERE project_id = ? AND scene_index = ?",
+                (project_id, scene_index),
+            ).fetchone()
+        assert row is not None
+        return _scene_from_row(row)
+
+    # Alias descriptivo para el gate de render
+    set_html_sha256 = update_html_sha256
 
     def invalidate_project_scenes(self, project_id: str) -> int:
         """Mark every scene of a project as pending and drop rendered clips."""

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,13 @@ from playwright.sync_api import sync_playwright
 from mcp_videos.core.models import Project, Scene, ValidationStatus
 from mcp_videos.core.workspace import WorkspaceManager
 from mcp_videos.db.repositories import SceneRepository
+from mcp_videos.scenes.manifest import (
+    SceneManifest,
+    find_manifest_for_html,
+    find_step_anchor_positions,
+    parse_manifest,
+    validate_manifest,
+)
 
 HARNESS_MARKER = "data-mcp-videos-harness"
 HARNESS_GLOBAL = "__MCP_VIDEOS_HARNESS__"
@@ -46,6 +54,35 @@ _HARNESS_CACHE: str | None = None
 
 class SceneValidationError(RuntimeError):
     """Raised when the validator cannot prepare or run a scene."""
+
+
+class ManifestValidationError(SceneValidationError):
+    """Escena rechazada por su manifiesto; el estado previo queda intacto."""
+
+    def __init__(self, errors: Sequence[str]) -> None:
+        self.errors = list(errors)
+        super().__init__("escena rechazada por su manifiesto: " + "; ".join(self.errors))
+
+
+def compute_html_sha256(content: str | bytes) -> str:
+    """Devuelve el SHA-256 hex del HTML aprobado que persiste ``scenes``."""
+    payload = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def resolve_manifest(
+    manifest: SceneManifest | Mapping[str, Any] | str | Path | None,
+    *,
+    html_path: Path | None = None,
+) -> SceneManifest | None:
+    """Resuelve un manifiesto explicito o el sidecar junto al HTML, si existe."""
+    if manifest is not None:
+        return parse_manifest(manifest)
+    if html_path is not None:
+        sidecar = find_manifest_for_html(html_path)
+        if sidecar is not None:
+            return parse_manifest(sidecar)
+    return None
 
 
 @dataclass(slots=True)
@@ -258,8 +295,16 @@ class SceneValidator:
         html_path: Path | str | None = None,
         width: int | None = None,
         height: int | None = None,
+        manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
+        words: Sequence[object] | None = None,
+        scene_start_ms: int = 0,
     ) -> ValidationResult:
-        """Instrument ``html`` and validate it at ``t=0``, ``t=dur/2`` and ``t=dur``."""
+        """Instrument ``html`` and validate it at ``t=0``, ``t=dur/2`` and ``t=dur``.
+
+        Si se pasa un manifiesto (o existe su sidecar junto a ``html_path``),
+        anade los errores de contrato guion-pantalla y el chequeo de timing
+        por ancla a :attr:`ValidationResult.errors`.
+        """
 
         if isinstance(duration_ms, bool) or not isinstance(duration_ms, int):
             raise ValueError("duration_ms debe ser un entero")
@@ -269,29 +314,44 @@ class SceneValidator:
         prepared = inject_harness(html)
         viewport_width = self.width if width is None else width
         viewport_height = self.height if height is None else height
+        resolved_manifest = resolve_manifest(
+            manifest,
+            html_path=Path(html_path) if html_path is not None else None,
+        )
 
         if html_path is None:
             with tempfile.TemporaryDirectory(prefix="mcp-videos-scene-") as temp_dir:
                 target = Path(temp_dir) / "scene.html"
                 target.write_text(prepared, encoding="utf-8")
-                return self._validate_file(
+                result = self._validate_file(
                     target,
                     duration_ms=duration_ms,
                     width=viewport_width,
                     height=viewport_height,
+                    manifest=resolved_manifest,
+                    words=words,
+                    scene_start_ms=scene_start_ms,
                 )
+        else:
+            target = Path(html_path).expanduser()
+            if not target.is_absolute():
+                target = target.resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(prepared, encoding="utf-8")
+            result = self._validate_file(
+                target,
+                duration_ms=duration_ms,
+                width=viewport_width,
+                height=viewport_height,
+                manifest=resolved_manifest,
+                words=words,
+                scene_start_ms=scene_start_ms,
+            )
 
-        target = Path(html_path).expanduser()
-        if not target.is_absolute():
-            target = target.resolve()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(prepared, encoding="utf-8")
-        return self._validate_file(
-            target,
-            duration_ms=duration_ms,
-            width=viewport_width,
-            height=viewport_height,
-        )
+        if resolved_manifest is not None:
+            extra = validate_manifest(resolved_manifest, html=prepared, words=words)
+            result.errors = _deduplicate([*result.errors, *extra])
+        return result
 
     def validate_file(
         self,
@@ -322,6 +382,9 @@ class SceneValidator:
         duration_ms: int,
         width: int,
         height: int,
+        manifest: SceneManifest | None = None,
+        words: Sequence[object] | None = None,
+        scene_start_ms: int = 0,
     ) -> ValidationResult:
         times = [0.0, duration_ms / 2.0, float(duration_ms)]
         result = ValidationResult(duration_ms=duration_ms, checked_times_ms=list(times))
@@ -350,7 +413,14 @@ class SceneValidator:
                 except PlaywrightError as exc:
                     result.errors.append(f"navigation: {_normalize_message(exc)}")
                 else:
-                    self._inspect_and_seek(page, times, result)
+                    self._inspect_and_seek(
+                        page,
+                        times,
+                        result,
+                        manifest=manifest,
+                        words=words,
+                        scene_start_ms=scene_start_ms,
+                    )
 
                 with contextlib.suppress(PlaywrightError):
                     context.close()
@@ -404,11 +474,13 @@ class SceneValidator:
         page: Any,
         times: Sequence[float],
         result: ValidationResult,
+        *,
+        manifest: SceneManifest | None = None,
+        words: Sequence[object] | None = None,
+        scene_start_ms: int = 0,
     ) -> None:
         try:
-            has_clock = bool(
-                page.evaluate("typeof window.__setFrameTime === 'function'")
-            )
+            has_clock = bool(page.evaluate("typeof window.__setFrameTime === 'function'"))
         except PlaywrightError as exc:
             result.errors.append(f"clock: {_normalize_message(exc)}")
             return
@@ -451,9 +523,91 @@ class SceneValidator:
                     time_ms,
                 )
             except PlaywrightError as exc:
-                result.errors.append(
-                    f"seek t={time_ms:g}ms: {_normalize_message(exc)}"
-                )
+                result.errors.append(f"seek t={time_ms:g}ms: {_normalize_message(exc)}")
+
+        if manifest is not None and words:
+            self._check_step_timing(page, manifest, words, scene_start_ms, result)
+
+    def _check_step_timing(
+        self,
+        page: Any,
+        manifest: SceneManifest,
+        words: Sequence[object],
+        scene_start_ms: int,
+        result: ValidationResult,
+    ) -> None:
+        """Verifica en Chromium que cada ``[data-claim]`` llega con su palabra.
+
+        Para cada step busca ``seek(t_ancla-50ms)`` vs ``seek(t_ancla+150ms)``:
+        el valor declarado no debe verse en ``[data-claim="<clave>"]`` antes
+        del ancla y si debe verse despues. Si la escena no usa la convencion
+        ``data-claim`` el chequeo se omite (no se inventa un defecto).
+        """
+
+        starts: list[int] = []
+        for item in words:
+            if isinstance(item, Mapping):
+                raw_start = item.get("start_ms", item.get("startMs", 0))
+            else:
+                raw_start = getattr(item, "start_ms", 0)
+            starts.append(int(raw_start) if isinstance(raw_start, (int, float)) else 0)
+        positions = find_step_anchor_positions(manifest, words)
+        for step, position in zip(manifest.steps, positions, strict=False):
+            if position < 0 or position >= len(starts) or not step.show:
+                continue
+            absolute_ms = starts[position]
+            anchor_ms = (
+                absolute_ms - scene_start_ms
+                if scene_start_ms > 0 and absolute_ms >= scene_start_ms
+                else absolute_ms
+            )
+            for key, expected in step.show.items():
+                safe_key = str(key).replace('"', "").replace("\\", "")
+                selector = f'[data-claim="{safe_key}"]'
+                try:
+                    probe = page.evaluate(
+                        """
+                        ([selector, timeMs]) => {
+                          const setter = window.__setFrameTime;
+                          if (typeof setter !== 'function') return null;
+                          setter(timeMs);
+                          const node = document.querySelector(selector);
+                          return node ? node.textContent : null;
+                        }
+                        """,
+                        [selector, max(0.0, float(anchor_ms) - 50.0)],
+                    )
+                except PlaywrightError as exc:
+                    result.errors.append(f"step timing: {_normalize_message(exc)}")
+                    return
+                if probe is None:
+                    continue  # la escena no usa data-claim para esta clave
+                if anchor_ms > 0 and str(expected) in str(probe):
+                    result.errors.append(
+                        f"manifest: {key}={expected!r} ya visible antes de "
+                        f"su ancla {step.anchor_word!r} (t-50ms)"
+                    )
+                try:
+                    after = page.evaluate(
+                        """
+                        ([selector, timeMs]) => {
+                          const setter = window.__setFrameTime;
+                          if (typeof setter !== 'function') return null;
+                          setter(timeMs);
+                          const node = document.querySelector(selector);
+                          return node ? node.textContent : null;
+                        }
+                        """,
+                        [selector, float(anchor_ms) + 150.0],
+                    )
+                except PlaywrightError as exc:
+                    result.errors.append(f"step timing: {_normalize_message(exc)}")
+                    return
+                if after is not None and str(expected) not in str(after):
+                    result.errors.append(
+                        f"manifest: {key}={expected!r} no aparece tras "
+                        f"su ancla {step.anchor_word!r} (t+150ms)"
+                    )
 
     def validate_scene(
         self,
@@ -462,8 +616,16 @@ class SceneValidator:
         project: Project | None = None,
         workspace: WorkspaceManager | None = None,
         html_content: str | None = None,
+        manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
+        words: Sequence[object] | None = None,
     ) -> Scene:
-        """Validate an already persisted scene and update its repository gate."""
+        """Validate an already persisted scene and update its repository gate.
+
+        Con manifiesto (explicito o sidecar), la validacion es atomica: se
+        valida en temporal y solo se escribe/publica si pasa; si falla se
+        lanza :class:`ManifestValidationError` sin tocar el HTML en disco
+        ni el registro previo (incluido su ``html_sha256``).
+        """
 
         resolved_workspace = workspace or self.workspace
         if resolved_workspace is None:
@@ -481,31 +643,52 @@ class SceneValidator:
             html_content = scene_path.read_text(encoding="utf-8")
 
         prepared = inject_harness(html_content)
-        scene_path.parent.mkdir(parents=True, exist_ok=True)
-        scene_path.write_text(prepared, encoding="utf-8")
-
+        resolved_manifest = resolve_manifest(manifest, html_path=scene_path)
         width = project.width if project is not None else self.width
         height = project.height if project is not None else self.height
-        result = self.validate_html(
-            prepared,
-            duration_ms=scene.end_ms - scene.start_ms,
-            html_path=scene_path,
-            width=width,
-            height=height,
-        )
+
+        if resolved_manifest is not None:
+            result = self.validate_html(
+                prepared,
+                duration_ms=scene.end_ms - scene.start_ms,
+                html_path=None,
+                width=width,
+                height=height,
+                manifest=resolved_manifest,
+                words=words,
+                scene_start_ms=scene.start_ms,
+            )
+            if not result.valid:
+                raise ManifestValidationError(result.errors)
+            scene_path.parent.mkdir(parents=True, exist_ok=True)
+            scene_path.write_text(prepared, encoding="utf-8")
+            html_sha256 = compute_html_sha256(prepared)
+        else:
+            scene_path.parent.mkdir(parents=True, exist_ok=True)
+            scene_path.write_text(prepared, encoding="utf-8")
+            result = self.validate_html(
+                prepared,
+                duration_ms=scene.end_ms - scene.start_ms,
+                html_path=scene_path,
+                width=width,
+                height=height,
+            )
+            html_sha256 = compute_html_sha256(prepared) if result.valid else None
 
         if self.repository is None:
-            return scene.model_copy(
-                update={
-                    "validation_status": result.status,
-                    "validation_errors": list(result.errors),
-                }
-            )
+            updates: dict[str, Any] = {
+                "validation_status": result.status,
+                "validation_errors": list(result.errors),
+            }
+            if html_sha256 is not None:
+                updates["html_sha256"] = html_sha256
+            return scene.model_copy(update=updates)
         return self.repository.update_validation(
             scene.project_id,
             scene.scene_index,
             result.status,
             result.errors,
+            html_sha256=html_sha256,
         )
 
     def validate_and_save(
@@ -521,8 +704,18 @@ class SceneValidator:
         width: int | None = None,
         height: int | None = None,
         workspace: WorkspaceManager | None = None,
+        manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
+        words: Sequence[object] | None = None,
     ) -> Scene:
-        """Write a scene into its workspace, validate it and persist the result."""
+        """Write a scene into its workspace, validate it and persist the result.
+
+        Modo atomico (manifiesto explicito o sidecar ``scene_XX.manifest.json``
+        en el workspace): valida cifras/pasos y Chromium en temporal ANTES de
+        escribir el HTML o hacer ``upsert``; si algo falla lanza
+        :class:`ManifestValidationError` y preserva intactos el HTML y el
+        registro previos. Al aprobar persiste ``html_sha256``. Sin manifiesto
+        se conserva el flujo legacy (persiste ``invalid`` con errores).
+        """
 
         if self.repository is None:
             raise SceneValidationError("Se requiere un SceneRepository para persistir escenas")
@@ -538,6 +731,30 @@ class SceneValidator:
 
         resolved_workspace.ensure_project_dirs(project_id)
         prepared = inject_harness(html_content)
+        scene_path = resolved_workspace.scene_html_path(project_id, scene_index)
+        sidecar = resolved_workspace.scene_manifest_path(project_id, scene_index)
+        resolved_manifest = (
+            parse_manifest(sidecar)
+            if manifest is None and sidecar.is_file()
+            else resolve_manifest(manifest)
+        )
+
+        if resolved_manifest is not None:
+            return self._validate_and_save_atomic(
+                project_id=project_id,
+                scene_index=scene_index,
+                prepared=prepared,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                title=title,
+                prompt_used=prompt_used,
+                width=width,
+                height=height,
+                workspace=resolved_workspace,
+                manifest=resolved_manifest,
+                words=words,
+            )
+
         scene_path = resolved_workspace.write_scene_html(project_id, scene_index, prepared)
         relative_path = resolved_workspace.relative_project_path(project_id, scene_path)
 
@@ -573,7 +790,65 @@ class SceneValidator:
             scene_index,
             result.status,
             result.errors,
+            html_sha256=compute_html_sha256(prepared) if result.valid else None,
         )
+
+    def _validate_and_save_atomic(
+        self,
+        *,
+        project_id: str,
+        scene_index: int,
+        prepared: str,
+        start_ms: int,
+        end_ms: int,
+        title: str | None,
+        prompt_used: str,
+        width: int | None,
+        height: int | None,
+        workspace: WorkspaceManager,
+        manifest: SceneManifest,
+        words: Sequence[object] | None,
+    ) -> Scene:
+        """Valida en memoria/temporal y solo publica si el contrato pasa."""
+
+        pure_errors = validate_manifest(manifest, html=prepared, words=words)
+        if pure_errors:
+            raise ManifestValidationError(pure_errors)
+
+        try:
+            result = self.validate_html(
+                prepared,
+                duration_ms=end_ms - start_ms,
+                html_path=None,
+                width=width,
+                height=height,
+                manifest=manifest,
+                words=words,
+                scene_start_ms=start_ms,
+            )
+        except Exception as exc:
+            raise ManifestValidationError(
+                [f"validation exception: {_normalize_message(exc)}"]
+            ) from exc
+        if not result.valid:
+            raise ManifestValidationError(result.errors)
+
+        scene_path = workspace.write_scene_html(project_id, scene_index, prepared)
+        relative_path = workspace.relative_project_path(project_id, scene_path)
+        scene = Scene(
+            project_id=project_id,
+            scene_index=scene_index,
+            title=title or f"Escena {scene_index:02d}",
+            start_ms=start_ms,
+            end_ms=end_ms,
+            html_path=relative_path,
+            prompt_used=prompt_used,
+            validation_status=ValidationStatus.VALID,
+            validation_errors=[],
+            html_sha256=compute_html_sha256(prepared),
+        )
+        assert self.repository is not None
+        return self.repository.upsert(scene)
 
 
 __all__ = [
@@ -585,9 +860,11 @@ __all__ = [
     "HARNESS_GLOBAL",
     "HARNESS_MARKER",
     "HARNESS_PATH",
+    "ManifestValidationError",
     "SceneValidationError",
     "SceneValidator",
     "ValidationResult",
+    "compute_html_sha256",
     "find_chromium_executable",
     "html_declares_clock",
     "inject_harness",
@@ -595,4 +872,5 @@ __all__ = [
     "load_harness_script",
     "needs_harness",
     "prepare_scene_html",
+    "resolve_manifest",
 ]

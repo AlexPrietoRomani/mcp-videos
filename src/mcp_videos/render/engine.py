@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import shutil
 import subprocess
@@ -51,6 +52,12 @@ DEFAULT_AUDIO_BITRATE = "192k"
 DEFAULT_PAGE_LOAD_TIMEOUT_MS = 30_000
 DEFAULT_FFMPEG_TIMEOUT_S = 600.0
 ProgressCallback = Callable[[int], None]
+RENDER_MODE_CSS = (
+    ".word-cue, .word-cues, .caption-card, .caption-words, "
+    "[data-preview-only] { display: none !important; }"
+)
+RENDER_MODE_CLASS = "render-mode"
+RENDER_MODE_ATTRIBUTE = "data-render-mode"
 
 
 class RenderEngineError(RuntimeError):
@@ -74,6 +81,45 @@ class RenderResult:
     subtitles_path: Path | None
     total_frames: int
     rendered_frames: int
+
+
+def apply_render_mode_to_page(page: object) -> None:
+    """Oculta cues/timecode de preview en una pagina capturada para MP4.
+
+    Marca ``html``/``body`` con la clase ``render-mode`` y el atributo
+    ``data-render-mode="mp4"``, e inyecta el CSS que oculta
+    ``.word-cue``/``.word-cues``/``.caption-card``/``[data-preview-only]``:
+    en el MP4 solo queda la capa ASS quemada en la banda segura, mientras
+    que en el Preview Web los cues siguen visibles e interactivos.
+    """
+
+    evaluate = getattr(page, "evaluate", None)
+    if callable(evaluate):
+        evaluate(
+            "() => {"
+            "document.documentElement.classList.add('render-mode');"
+            "if (document.body) {"
+            "document.body.classList.add('render-mode');"
+            "document.body.setAttribute('data-render-mode', 'mp4');"
+            "}}"
+        )
+    add_style_tag = getattr(page, "add_style_tag", None)
+    if callable(add_style_tag):
+        try:
+            add_style_tag(content=RENDER_MODE_CSS)
+            return
+        except Exception:
+            pass
+    if callable(evaluate):
+        evaluate(
+            "(css) => {"
+            "const style = document.createElement('style');"
+            "style.setAttribute('data-mcp-render-mode', '1');"
+            "style.textContent = css;"
+            "document.head.appendChild(style);"
+            "}",
+            RENDER_MODE_CSS,
+        )
 
 
 def _escape_filter_path(path: Path) -> str:
@@ -126,6 +172,8 @@ class DeterministicRenderEngine:
         self,
         project: Project | str,
         words: Sequence[WordTimestamp] | None = None,
+        *,
+        safe_band_bottom_px: int | None = None,
     ) -> Path:
         """Generate the project ``subtitles.ass`` from persisted word timestamps."""
 
@@ -143,6 +191,7 @@ class DeterministicRenderEngine:
             resolved.width,
             resolved.height,
             self.subtitles_path(resolved.id),
+            safe_band_bottom_px=safe_band_bottom_px,
         )
 
     def validate_scene_preconditions(
@@ -180,6 +229,14 @@ class DeterministicRenderEngine:
                 raise RenderEngineError(
                     f"no existe el HTML de la escena {scene.scene_index}: {html_path}"
                 )
+            expected_hash = scene.html_sha256
+            if expected_hash:
+                actual_hash = hashlib.sha256(html_path.read_bytes()).hexdigest()
+                if actual_hash != expected_hash:
+                    raise RenderEngineError(
+                        f"html_sha256 no coincide en la escena {scene.scene_index}: "
+                        f"esperado {expected_hash}, recibido {actual_hash}"
+                    )
         return ordered
 
     def build_ffmpeg_command(
@@ -313,6 +370,7 @@ class DeterministicRenderEngine:
                 process.stdin,
                 total_frames,
                 report_progress,
+                hide_preview_overlays=should_burn_subtitles,
             )
             process.stdin.close()
             returncode = process.wait(timeout=DEFAULT_FFMPEG_TIMEOUT_S)
@@ -546,6 +604,15 @@ class DeterministicRenderEngine:
                     f"{fallback}: {fallback_error}"
                 ) from fallback_error
 
+    @staticmethod
+    def _apply_render_mode(page: object) -> None:
+        """Aplica el modo render MP4 (oculta overlays de preview) a la pagina."""
+
+        apply_render_mode_to_page(page)
+
+    # Alias publico para pruebas e integraciones del visor de render
+    apply_render_mode = _apply_render_mode
+
     def _fallback_chromium(self) -> str | None:
         if self.fallback_chromium_path is not None:
             candidate = Path(self.fallback_chromium_path)
@@ -564,6 +631,8 @@ class DeterministicRenderEngine:
         stdin: BinaryIO,
         total_frames: int,
         progress: ProgressCallback,
+        *,
+        hide_preview_overlays: bool = False,
     ) -> None:
         if not scenes:
             raise RenderEngineError("no hay escenas para capturar")
@@ -610,6 +679,10 @@ class DeterministicRenderEngine:
                             raise RenderEngineError(
                                 f"no se pudo cargar la escena {scene.scene_index}: {exc}"
                             ) from exc
+                        if hide_preview_overlays:
+                            # MP4 con ASS quemado: fuera cues/timecode HTML
+                            # de preview; el Preview Web los conserva.
+                            self._apply_render_mode(page)
                         loaded_scene_index = scene.scene_index
 
                     local_time_ms = max(0.0, time_ms - scene.start_ms)
@@ -641,9 +714,13 @@ class DeterministicRenderEngine:
 __all__ = [
     "DEFAULT_AUDIO_BITRATE",
     "DEFAULT_FALLBACK_CHROMIUM_PATH",
+    "RENDER_MODE_ATTRIBUTE",
+    "RENDER_MODE_CLASS",
+    "RENDER_MODE_CSS",
     "SUBTITLES_FILENAME",
     "DeterministicRenderEngine",
     "RenderEngineError",
     "RenderResult",
     "SceneNotValidatedError",
+    "apply_render_mode_to_page",
 ]
