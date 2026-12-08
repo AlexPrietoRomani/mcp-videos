@@ -342,6 +342,7 @@ class ProjectOrchestrator:
         html_content: str | None = None,
         prompt: str = "",
         provider: str | None = None,
+        manifest: Mapping[str, Any] | Any = None,
     ) -> dict[str, Any]:
         """Persist or generate one scene and run the headless validation gate."""
 
@@ -375,6 +376,9 @@ class ProjectOrchestrator:
         if not isinstance(html_content, str) or not html_content.strip():
             raise OrchestratorError("html_content no puede estar vacío")
 
+        validator_kwargs: dict[str, Any] = {}
+        if manifest is not None:
+            validator_kwargs["manifest"] = manifest
         scene = self.scene_validator.validate_and_save(
             project_id,
             scene_index,
@@ -386,6 +390,7 @@ class ProjectOrchestrator:
             width=project.width,
             height=project.height,
             workspace=self.workspace,
+            **validator_kwargs,
         )
         scenes_ready = self._refresh_scene_status(project_id)
         return self._scene_payload(scene, scenes_ready=scenes_ready)
@@ -433,6 +438,9 @@ class ProjectOrchestrator:
         *,
         burn_subtitles: bool = True,
         fps: int | None = None,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
     ) -> dict[str, Any]:
         """Render every validated scene into the project ``final.mp4``."""
 
@@ -447,17 +455,25 @@ class ProjectOrchestrator:
             )
             project = self.projects.save(project)
         scenes = self.scenes.list_by_project(project_id)
+        render_kwargs: dict[str, Any] = {}
+        if image_format is not None:
+            render_kwargs["image_format"] = image_format
+        if jpeg_quality is not None:
+            render_kwargs["jpeg_quality"] = jpeg_quality
+        if parallel_workers is not None:
+            render_kwargs["parallel_workers"] = parallel_workers
         result = self.render_engine.render_project(
             project,
             scenes,
             burn_subtitles=burn_subtitles,
+            **render_kwargs,
         )
         updated = self.projects.get_or_raise(project_id)
         relative_output = self.workspace.relative_project_path(
             project_id,
             result.output_path,
         )
-        return {
+        payload: dict[str, Any] = {
             "job_id": result.job.id,
             "project_id": project_id,
             "status": result.job.status.value,
@@ -472,6 +488,13 @@ class ProjectOrchestrator:
                 str(result.subtitles_path) if result.subtitles_path is not None else None
             ),
         }
+        if render_kwargs:
+            payload["image_format"] = getattr(result, "image_format", image_format)
+            payload["jpeg_quality"] = jpeg_quality
+            payload["parallel_workers"] = getattr(
+                result, "parallel_workers", parallel_workers
+            )
+        return payload
 
     def build_demo_short(
         self,

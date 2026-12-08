@@ -8,7 +8,9 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -53,9 +55,13 @@ DEFAULT_PAGE_LOAD_TIMEOUT_MS = 30_000
 DEFAULT_FFMPEG_TIMEOUT_S = 600.0
 ProgressCallback = Callable[[int], None]
 RENDER_MODE_CSS = (
-    ".word-cue, .word-cues, .caption-card, .caption-words, "
+    ".word-cue, .word-cues, .cue, .cues, .caption-card, .caption-words, "
     "[data-preview-only] { display: none !important; }"
 )
+SUPPORTED_IMAGE_FORMATS = ("png", "jpeg")
+DEFAULT_JPEG_QUALITY = 92
+MAX_PARALLEL_WORKERS = 4
+DEFAULT_PROGRESS_INTERVAL_S = 1.0
 RENDER_MODE_CLASS = "render-mode"
 RENDER_MODE_ATTRIBUTE = "data-render-mode"
 
@@ -73,6 +79,166 @@ class SceneNotValidatedError(RenderEngineError):
 
 
 @dataclass(frozen=True)
+class RenderOptions:
+    """Opciones de captura Chromium configurables para un render (SF7.3).
+
+    ``image_format='jpeg'`` captura en JPEG (``jpeg_quality``, por defecto
+    92) y alimenta FFmpeg ``image2pipe`` con ``-vcodec mjpeg``; el defecto
+    compatible sigue siendo ``'png'`` sin perdida. ``parallel_workers``
+    (1..4) captura rangos contiguos de escenas en paralelo manteniendo el
+    orden determinista exacto de frames hacia FFmpeg.
+    ``progress_interval_s`` limita el flush de progreso en SQLite.
+    """
+
+    image_format: str = "png"
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY
+    parallel_workers: int = 1
+    progress_interval_s: float = DEFAULT_PROGRESS_INTERVAL_S
+
+    def __post_init__(self) -> None:
+        if self.image_format not in SUPPORTED_IMAGE_FORMATS:
+            raise ValueError("image_format debe ser 'png' o 'jpeg'")
+        if isinstance(self.jpeg_quality, bool) or not (1 <= int(self.jpeg_quality) <= 100):
+            raise ValueError("jpeg_quality debe estar entre 1 y 100")
+        if (
+            isinstance(self.parallel_workers, bool)
+            or not (1 <= int(self.parallel_workers) <= MAX_PARALLEL_WORKERS)
+        ):
+            raise ValueError(f"parallel_workers debe estar entre 1 y {MAX_PARALLEL_WORKERS}")
+        if float(self.progress_interval_s) < 0:
+            raise ValueError("progress_interval_s debe ser >= 0")
+
+    @property
+    def screenshot_format(self) -> str:
+        """Alias historico de ``image_format`` (nombre previo de la opcion)."""
+        return self.image_format
+
+
+class ProgressThrottler:
+    """Limita los callbacks de progreso a uno por ``interval_s`` (SF7.3).
+
+    El primer valor siempre se emite, despues como maximo uno cada
+    ``interval_s`` segundos, y el valor final (``total_frames``, 100 %)
+    siempre. :meth:`flush` fuerza la emision si el valor cambio.
+    """
+
+    def __init__(
+        self,
+        callback: ProgressCallback,
+        *,
+        total_frames: int,
+        interval_s: float = DEFAULT_PROGRESS_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if total_frames <= 0:
+            raise ValueError("total_frames debe ser > 0")
+        if float(interval_s) < 0:
+            raise ValueError("interval_s debe ser >= 0")
+        self._callback = callback
+        self.total_frames = int(total_frames)
+        self.interval_s = float(interval_s)
+        self._clock = clock
+        self._last_flush_at: float | None = None
+        self._last_value: int | None = None
+        self.flush_count = 0
+
+    def __call__(self, rendered_frames: int) -> bool:
+        """Emite el progreso si toca (devuelve ``True`` si se emitio)."""
+        now = self._clock()
+        is_final = rendered_frames >= self.total_frames
+        due = (
+            is_final
+            or self._last_flush_at is None
+            or (now - self._last_flush_at) >= self.interval_s
+        )
+        if not due:
+            return False
+        return self._emit(rendered_frames, now)
+
+    def flush(self, rendered_frames: int) -> bool:
+        """Fuerza la emision salvo que ese valor ya se haya emitido."""
+        if rendered_frames == self._last_value:
+            return False
+        return self._emit(rendered_frames, self._clock())
+
+    def _emit(self, rendered_frames: int, now: float) -> bool:
+        self._callback(int(rendered_frames))
+        self._last_flush_at = now
+        self._last_value = int(rendered_frames)
+        self.flush_count += 1
+        return True
+
+
+# Alias descriptivo usado por la tarea SF7.3 (throttle de progreso 1/s).
+ThrottledProgressCallback = ProgressThrottler
+
+
+def partition_scene_indexes(counts: Sequence[int], workers: int) -> list[list[int]]:
+    """Parte posiciones de escena en grupos contiguos balanceados por frames.
+
+    Devuelve como maximo ``workers`` grupos contiguos (en orden) que cubren
+    cada posicion exactamente una vez.
+    """
+    if workers < 1:
+        raise ValueError("workers debe ser >= 1")
+    positions = list(range(len(counts)))
+    if not positions or workers == 1 or len(positions) == 1:
+        return [positions] if positions else []
+    effective = min(int(workers), len(positions))
+    total = sum(int(c) for c in counts)
+    target = -(-total // effective)  # ceil sin flotantes
+    groups: list[list[int]] = []
+    current: list[int] = []
+    current_frames = 0
+    for position in positions:
+        remaining_groups = effective - len(groups) - 1
+        remaining_positions = len(positions) - position
+        if (
+            current
+            and len(groups) < effective - 1
+            and current_frames >= target
+            and remaining_positions > remaining_groups
+        ):
+            groups.append(current)
+            current = []
+            current_frames = 0
+        current.append(position)
+        current_frames += int(counts[position])
+    if current:
+        groups.append(current)
+    return groups
+
+
+def scene_frame_ranges(
+    project: Project,
+    scenes: Sequence[Scene],
+    total_frames: int,
+) -> list[tuple[Scene, int, int]]:
+    """Devuelve ``(escena, primer_frame, frame_excluido)`` por escena, en orden."""
+    if not scenes:
+        raise RenderEngineError("no hay escenas para capturar")
+    ranges: list[tuple[Scene, int, int]] = []
+    scene_position = 0
+    range_start = 0
+    for frame_index in range(total_frames):
+        time_ms = frame_to_time_ms(frame_index, project.fps)
+        while scene_position + 1 < len(scenes) and time_ms >= scenes[scene_position].end_ms:
+            ranges.append(
+                (scenes[scene_position], range_start, frame_index)
+            )
+            scene_position += 1
+            range_start = frame_index
+        scene = scenes[scene_position]
+        if not scene.start_ms <= time_ms < scene.end_ms:
+            raise RenderEngineError(
+                f"el frame {frame_index} ({time_ms} ms) queda fuera de la "
+                f"escena {scene.scene_index}"
+            )
+    ranges.append((scenes[scene_position], range_start, total_frames))
+    return ranges
+
+
+@dataclass(frozen=True)
 class RenderResult:
     """Summary of a completed deterministic render."""
 
@@ -81,6 +247,8 @@ class RenderResult:
     subtitles_path: Path | None
     total_frames: int
     rendered_frames: int
+    image_format: str = "png"
+    parallel_workers: int = 1
 
 
 def apply_render_mode_to_page(page: object) -> None:
@@ -141,11 +309,14 @@ class DeterministicRenderEngine:
         ffmpeg_binary: str | None = None,
         chromium_executable_path: str | Path | None = None,
         fallback_chromium_path: str | Path | None = DEFAULT_FALLBACK_CHROMIUM_PATH,
-        screenshot_format: str = "png",
+        screenshot_format: str | None = None,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
+        progress_interval_s: float | None = None,
+        render_options: RenderOptions | None = None,
         job_repository: RenderJobRepository | None = None,
     ) -> None:
-        if screenshot_format not in {"png", "jpeg"}:
-            raise ValueError("screenshot_format debe ser 'png' o 'jpeg'")
         self.db = db
         self.workspace = workspace
         self.settings = settings or AppSettings()
@@ -156,11 +327,86 @@ class DeterministicRenderEngine:
         self.fallback_chromium_path = (
             str(fallback_chromium_path) if fallback_chromium_path is not None else None
         )
-        self.screenshot_format = screenshot_format
+        self.render_options = self._resolve_render_options(
+            render_options=render_options,
+            screenshot_format=screenshot_format,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            parallel_workers=parallel_workers,
+            progress_interval_s=progress_interval_s,
+        )
+        # Compatibilidad: screenshot_format era el nombre previo de la opcion.
+        self.screenshot_format = self.render_options.image_format
+        self.image_format = self.render_options.image_format
+        self.jpeg_quality = self.render_options.jpeg_quality
+        self.parallel_workers = self.render_options.parallel_workers
+        self.progress_interval_s = self.render_options.progress_interval_s
+        self.last_capture_stats: dict[str, float] | None = None
         self.projects = ProjectRepository(db)
         self.scenes = SceneRepository(db)
         self.dialogues = DialogueRepository(db)
         self.jobs = job_repository or RenderJobRepository(db)
+
+    def _resolve_render_options(
+        self,
+        *,
+        render_options: RenderOptions | None = None,
+        screenshot_format: str | None = None,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
+        progress_interval_s: float | None = None,
+    ) -> RenderOptions:
+        """Combina ``RenderOptions`` + kwargs explicitos + ``AppSettings``."""
+        if (
+            screenshot_format is not None
+            and image_format is not None
+            and screenshot_format != image_format
+        ):
+            raise ValueError(
+                "screenshot_format e image_format no pueden diferir: "
+                f"{screenshot_format!r} != {image_format!r}"
+            )
+        chosen_format = image_format or screenshot_format
+        base = render_options
+        if base is None:
+            base = RenderOptions(
+                image_format=str(getattr(self.settings, "render_image_format", "png")),
+                jpeg_quality=int(getattr(self.settings, "render_jpeg_quality", 92)),
+                parallel_workers=int(getattr(self.settings, "render_parallel_workers", 1)),
+                progress_interval_s=float(
+                    getattr(self.settings, "render_progress_interval_s", 1.0)
+                ),
+            )
+        return RenderOptions(
+            image_format=chosen_format or base.image_format,
+            jpeg_quality=base.jpeg_quality if jpeg_quality is None else int(jpeg_quality),
+            parallel_workers=(
+                base.parallel_workers if parallel_workers is None else int(parallel_workers)
+            ),
+            progress_interval_s=(
+                base.progress_interval_s
+                if progress_interval_s is None
+                else float(progress_interval_s)
+            ),
+        )
+
+    def _effective_options(
+        self,
+        *,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
+        progress_interval_s: float | None = None,
+    ) -> RenderOptions:
+        """Opciones efectivas de una llamada (sobrescriben las del motor)."""
+        return self._resolve_render_options(
+            render_options=self.render_options,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            parallel_workers=parallel_workers,
+            progress_interval_s=progress_interval_s,
+        )
 
     def subtitles_path(self, project_id: str) -> Path:
         """Return the canonical ASS subtitle path inside the project workspace."""
@@ -248,6 +494,7 @@ class DeterministicRenderEngine:
         burn_subtitles: bool = True,
         subtitles_path: Path | str | None = None,
         total_frames: int | None = None,
+        image_format: str | None = None,
     ) -> list[str]:
         """Build the FFmpeg invocation used to mux captured frames and master audio."""
 
@@ -266,23 +513,33 @@ class DeterministicRenderEngine:
             "image2pipe",
             "-framerate",
             str(project.fps),
-            "-i",
-            "-",
-            "-i",
-            str(master_audio_path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            str(self.settings.ffmpeg_crf),
-            "-pix_fmt",
-            "yuv420p",
         ]
+        resolved_format = image_format or self.image_format
+        if resolved_format not in SUPPORTED_IMAGE_FORMATS:
+            raise ValueError("image_format debe ser 'png' o 'jpeg'")
+        if resolved_format == "jpeg":
+            # Frames JPEG por pipe: el demuxer image2pipe necesita mjpeg.
+            command.extend(["-vcodec", "mjpeg"])
+        command.extend(
+            [
+                "-i",
+                "-",
+                "-i",
+                str(master_audio_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                str(self.settings.ffmpeg_crf),
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
 
         if burn_subtitles:
             if subtitles_path is None:
@@ -312,9 +569,19 @@ class DeterministicRenderEngine:
         *,
         burn_subtitles: bool | None = None,
         words: Sequence[WordTimestamp] | None = None,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
+        progress_interval_s: float | None = None,
     ) -> RenderResult:
         """Render every scene into ``output/final.mp4`` and persist the render job."""
 
+        effective = self._effective_options(
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            parallel_workers=parallel_workers,
+            progress_interval_s=progress_interval_s,
+        )
         resolved = self._resolve_project(project)
         project_scenes = self.validate_scene_preconditions(
             resolved,
@@ -353,6 +620,7 @@ class DeterministicRenderEngine:
                 burn_subtitles=should_burn_subtitles,
                 subtitles_path=subtitles_path,
                 total_frames=total_frames,
+                image_format=effective.image_format,
             )
             process = self._start_ffmpeg(command)
             assert process.stdin is not None
@@ -361,17 +629,24 @@ class DeterministicRenderEngine:
             # the wait(timeout=...) below.
             stderr_chunks, stderr_reader = self._start_stderr_thread(process)
 
-            def report_progress(rendered_frames: int) -> None:
-                self.jobs.update_progress(job.id, rendered_frames)
-
+            # Throttle SQLite: como maximo un flush por segundo y el final.
+            throttler = ProgressThrottler(
+                lambda rendered: self.jobs.update_progress(job.id, rendered),
+                total_frames=total_frames,
+                interval_s=effective.progress_interval_s,
+            )
             self._capture_frames(
                 resolved,
                 project_scenes,
                 process.stdin,
                 total_frames,
-                report_progress,
+                throttler,
                 hide_preview_overlays=should_burn_subtitles,
+                image_format=effective.image_format,
+                jpeg_quality=effective.jpeg_quality,
+                parallel_workers=effective.parallel_workers,
             )
+            throttler.flush(total_frames)
             process.stdin.close()
             returncode = process.wait(timeout=DEFAULT_FFMPEG_TIMEOUT_S)
             if stderr_reader is not None:
@@ -395,6 +670,8 @@ class DeterministicRenderEngine:
                 subtitles_path=subtitles_path,
                 total_frames=total_frames,
                 rendered_frames=total_frames,
+                image_format=effective.image_format,
+                parallel_workers=effective.parallel_workers,
             )
         except Exception as exc:
             if process is not None:
@@ -419,6 +696,10 @@ class DeterministicRenderEngine:
         *,
         burn_subtitles: bool | None = None,
         words: Sequence[WordTimestamp] | None = None,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
+        progress_interval_s: float | None = None,
     ) -> RenderResult:
         """Alias for :meth:`render_project` accepting an explicit project and scenes."""
 
@@ -428,6 +709,10 @@ class DeterministicRenderEngine:
             master_audio_path,
             burn_subtitles=burn_subtitles,
             words=words,
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            parallel_workers=parallel_workers,
+            progress_interval_s=progress_interval_s,
         )
 
     def _resolve_project(self, project: Project | str) -> Project:
@@ -624,6 +909,165 @@ class DeterministicRenderEngine:
                 return located
         return None
 
+    @staticmethod
+    def _wait_for_fonts(page: object) -> None:
+        """Espera ``document.fonts.ready`` tras cargar una escena (SF7.3)."""
+        with contextlib.suppress(PlaywrightError, AttributeError):
+            page.evaluate("() => document.fonts.ready")  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _screenshot(page: object, *, image_format: str, jpeg_quality: int) -> bytes:
+        """Captura un frame en PNG o JPEG (con calidad) segun el formato."""
+        kwargs: dict[str, object] = {"type": image_format}
+        if image_format == "jpeg":
+            kwargs["quality"] = int(jpeg_quality)
+        return page.screenshot(**kwargs)  # type: ignore[attr-defined]
+
+    def _capture_range_frames(
+        self,
+        project: Project,
+        ranges_subset: list[tuple[Scene, int, int]],
+        *,
+        hide_preview_overlays: bool,
+        options: RenderOptions,
+    ) -> tuple[list[bytes], dict[str, float]]:
+        """Captura los frames de un rango contiguo de escenas en un worker."""
+        local_stats: dict[str, float] = {
+            "frames": 0.0,
+            "evaluate_ms": 0.0,
+            "screenshot_ms": 0.0,
+            "pipe_ms": 0.0,
+            "goto_ms": 0.0,
+        }
+        images: list[bytes] = []
+        with sync_playwright() as playwright:
+            browser = self._launch_browser(playwright)
+            try:
+                context = browser.new_context(
+                    viewport={"width": project.width, "height": project.height},
+                    device_scale_factor=1,
+                )
+                page = context.new_page()
+                page.set_default_timeout(DEFAULT_PAGE_LOAD_TIMEOUT_MS)
+                loaded_scene_index: int | None = None
+                for scene, first_frame, end_frame in ranges_subset:
+                    for frame_index in range(first_frame, end_frame):
+                        time_ms = frame_to_time_ms(frame_index, project.fps)
+                        if loaded_scene_index != scene.scene_index:
+                            html_path = self._resolve_scene_html(project, scene)
+                            try:
+                                started = time.perf_counter()
+                                page.goto(
+                                    html_path.as_uri(),
+                                    wait_until="load",
+                                    timeout=DEFAULT_PAGE_LOAD_TIMEOUT_MS,
+                                )
+                                page.wait_for_function(
+                                    "typeof window.__setFrameTime === 'function'",
+                                    timeout=DEFAULT_PAGE_LOAD_TIMEOUT_MS,
+                                )
+                                self._wait_for_fonts(page)
+                                local_stats["goto_ms"] += (
+                                    time.perf_counter() - started
+                                ) * 1000.0
+                            except PlaywrightError as exc:
+                                raise RenderEngineError(
+                                    f"no se pudo cargar la escena {scene.scene_index}: {exc}"
+                                ) from exc
+                            if hide_preview_overlays:
+                                self._apply_render_mode(page)
+                            loaded_scene_index = scene.scene_index
+                        local_time_ms = max(0.0, time_ms - scene.start_ms)
+                        try:
+                            started = time.perf_counter()
+                            page.evaluate(
+                                "(timeMs) => window.__setFrameTime(timeMs)",
+                                local_time_ms,
+                            )
+                            local_stats["evaluate_ms"] += (
+                                time.perf_counter() - started
+                            ) * 1000.0
+                            started = time.perf_counter()
+                            image = self._screenshot(
+                                page,
+                                image_format=options.image_format,
+                                jpeg_quality=options.jpeg_quality,
+                            )
+                            local_stats["screenshot_ms"] += (
+                                time.perf_counter() - started
+                            ) * 1000.0
+                        except PlaywrightError as exc:
+                            raise RenderEngineError(
+                                f"falló la captura de la escena {scene.scene_index} "
+                                f"en el frame {frame_index}: {exc}"
+                            ) from exc
+                        images.append(image)
+                        local_stats["frames"] += 1.0
+            finally:
+                browser.close()
+        return images, local_stats
+
+    def _capture_frames_parallel(
+        self,
+        project: Project,
+        scenes: Sequence[Scene],
+        stdin: BinaryIO,
+        total_frames: int,
+        progress: ProgressCallback,
+        *,
+        hide_preview_overlays: bool,
+        options: RenderOptions,
+        stats: dict[str, float],
+    ) -> None:
+        """Captura por rangos de escena en paralelo y escribe en orden exacto.
+
+        Cada worker captura su rango contiguo en su propio hilo/navegador;
+        el hilo principal escribe los buffers a FFmpeg en el orden original
+        de escenas/frames, de modo que el resultado es identico al secuencial.
+        """
+        ranges = scene_frame_ranges(project, scenes, total_frames)
+        counts = [end - start for _scene, start, end in ranges]
+        groups = partition_scene_indexes(counts, options.parallel_workers)
+        subsets = [[ranges[pos] for pos in group] for group in groups if group]
+
+        def run_worker(
+            subset: list[tuple[Scene, int, int]],
+        ) -> tuple[list[bytes], dict[str, float]]:
+            return self._capture_range_frames(
+                project,
+                subset,
+                hide_preview_overlays=hide_preview_overlays,
+                options=options,
+            )
+
+        with ThreadPoolExecutor(max_workers=max(1, len(subsets))) as executor:
+            futures = [executor.submit(run_worker, subset) for subset in subsets]
+            # result() en orden de grupo: buffers siempre en orden original.
+            results = [future.result() for future in futures]
+
+        written = 0
+        for images, local_stats in results:
+            for key in ("evaluate_ms", "screenshot_ms", "goto_ms", "frames"):
+                stats[key] = stats.get(key, 0.0) + float(local_stats.get(key, 0.0))
+            for image in images:
+                try:
+                    started = time.perf_counter()
+                    stdin.write(image)
+                    stdin.flush()
+                    stats["pipe_ms"] = stats.get("pipe_ms", 0.0) + (
+                        time.perf_counter() - started
+                    ) * 1000.0
+                except (BrokenPipeError, OSError) as exc:
+                    raise RenderEngineError(
+                        "FFmpeg cerró su stdin antes de terminar la captura"
+                    ) from exc
+                written += 1
+                progress(written)
+        if written != total_frames:
+            raise RenderEngineError(
+                f"la captura paralela escribio {written} frames, se esperaban {total_frames}"
+            )
+
     def _capture_frames(
         self,
         project: Project,
@@ -633,9 +1077,37 @@ class DeterministicRenderEngine:
         progress: ProgressCallback,
         *,
         hide_preview_overlays: bool = False,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
+        capture_stats: dict[str, float] | None = None,
     ) -> None:
         if not scenes:
             raise RenderEngineError("no hay escenas para capturar")
+        effective = self._effective_options(
+            image_format=image_format,
+            jpeg_quality=jpeg_quality,
+            parallel_workers=parallel_workers,
+        )
+        stats = capture_stats if capture_stats is not None else {}
+        stats.setdefault("frames", 0.0)
+        stats.setdefault("evaluate_ms", 0.0)
+        stats.setdefault("screenshot_ms", 0.0)
+        stats.setdefault("pipe_ms", 0.0)
+        stats.setdefault("goto_ms", 0.0)
+        self.last_capture_stats = stats
+        if effective.parallel_workers > 1:
+            self._capture_frames_parallel(
+                project,
+                scenes,
+                stdin,
+                total_frames,
+                progress,
+                hide_preview_overlays=hide_preview_overlays,
+                options=effective,
+                stats=stats,
+            )
+            return
 
         with sync_playwright() as playwright:
             browser = self._launch_browser(playwright)
@@ -675,6 +1147,7 @@ class DeterministicRenderEngine:
                                 "typeof window.__setFrameTime === 'function'",
                                 timeout=DEFAULT_PAGE_LOAD_TIMEOUT_MS,
                             )
+                            self._wait_for_fonts(page)
                         except PlaywrightError as exc:
                             raise RenderEngineError(
                                 f"no se pudo cargar la escena {scene.scene_index}: {exc}"
@@ -687,11 +1160,19 @@ class DeterministicRenderEngine:
 
                     local_time_ms = max(0.0, time_ms - scene.start_ms)
                     try:
+                        started = time.perf_counter()
                         page.evaluate(
                             "(timeMs) => window.__setFrameTime(timeMs)",
                             local_time_ms,
                         )
-                        image = page.screenshot(type=self.screenshot_format)
+                        stats["evaluate_ms"] += (time.perf_counter() - started) * 1000.0
+                        started = time.perf_counter()
+                        image = self._screenshot(
+                            page,
+                            image_format=effective.image_format,
+                            jpeg_quality=effective.jpeg_quality,
+                        )
+                        stats["screenshot_ms"] += (time.perf_counter() - started) * 1000.0
                     except PlaywrightError as exc:
                         raise RenderEngineError(
                             f"falló la captura de la escena {scene.scene_index} "
@@ -699,13 +1180,16 @@ class DeterministicRenderEngine:
                         ) from exc
 
                     try:
+                        started = time.perf_counter()
                         stdin.write(image)
                         stdin.flush()
+                        stats["pipe_ms"] += (time.perf_counter() - started) * 1000.0
                     except (BrokenPipeError, OSError) as exc:
                         raise RenderEngineError(
                             "FFmpeg cerró su stdin antes de terminar la captura"
                         ) from exc
 
+                    stats["frames"] += 1.0
                     progress(frame_index + 1)
             finally:
                 browser.close()
@@ -714,13 +1198,22 @@ class DeterministicRenderEngine:
 __all__ = [
     "DEFAULT_AUDIO_BITRATE",
     "DEFAULT_FALLBACK_CHROMIUM_PATH",
+    "DEFAULT_JPEG_QUALITY",
+    "DEFAULT_PROGRESS_INTERVAL_S",
+    "MAX_PARALLEL_WORKERS",
     "RENDER_MODE_ATTRIBUTE",
     "RENDER_MODE_CLASS",
     "RENDER_MODE_CSS",
     "SUBTITLES_FILENAME",
+    "SUPPORTED_IMAGE_FORMATS",
     "DeterministicRenderEngine",
+    "ProgressThrottler",
     "RenderEngineError",
+    "RenderOptions",
     "RenderResult",
     "SceneNotValidatedError",
+    "ThrottledProgressCallback",
     "apply_render_mode_to_page",
+    "partition_scene_indexes",
+    "scene_frame_ranges",
 ]
