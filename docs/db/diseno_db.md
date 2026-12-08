@@ -35,6 +35,9 @@ erDiagram
         TEXT engine "kokoro | piper | edge_tts | xtts | f5 | elevenlabs | openai"
         TEXT mode "preset | clone"
         TEXT language "es | en"
+        TEXT gender "female | male | neutral (mig. 0004)"
+        TEXT accent "acento o variante regional (mig. 0004)"
+        TEXT style_tags "JSON array de etiquetas de estilo (mig. 0004)"
         TEXT sample_wav_path "NULL en preset; ruta en data/voices/ para clone"
         TEXT config_json "JSON: speed, model_voice_id, temperature"
         TEXT created_at "datetime ISO-8601 UTC"
@@ -49,6 +52,7 @@ erDiagram
         INTEGER total_duration_ms ">= 0"
         TEXT master_audio_path "NULL hasta finalizar Flujo 2"
         TEXT status "draft | audio_ready | scenes_ready | rendered | failed"
+        TEXT brief_json "NULL o JSON serializado de VideoBrief (mig. 0004)"
         TEXT created_at "datetime ISO-8601 UTC"
         TEXT updated_at "datetime ISO-8601 UTC"
     }
@@ -161,6 +165,9 @@ erDiagram
 | `engine` | `TEXT` | `'kokoro' \| 'piper' \| 'edge_tts' \| 'xtts' \| 'f5' \| 'elevenlabs' \| 'openai'` | `NOT NULL CHECK(...)` | Motor de síntesis responsable |
 | `mode` | `TEXT` | `'preset' \| 'clone'` | `NOT NULL CHECK(...)` | Predefinida del motor o clonada desde muestra |
 | `language` | `TEXT` | Código ISO (`'es'`, `'en'`) | `NOT NULL DEFAULT 'es'` | Idioma principal de síntesis |
+| `gender` | `TEXT` | `'female' \| 'male' \| 'neutral'` | `NOT NULL DEFAULT 'neutral' CHECK(...)` (migración `0004`) | Género vocal para casting automático |
+| `accent` | `TEXT` | Texto libre (ej. `'es-ES'`, `'es-MX'`, `'neutral'`) | `NOT NULL DEFAULT 'neutral'` (migración `0004`) | Acento o variante regional de la voz |
+| `style_tags` | `TEXT` | Array JSON serializado | `NOT NULL DEFAULT '[]'` (migración `0004`) | Etiquetas estilísticas (ej. `["documental", "energico"]`) |
 | `sample_wav_path` | `TEXT` | Ruta relativa en `data/voices/` | `NULL` en `preset`; obligatorio si `mode = 'clone'` | Validado por `CHECK (mode = 'preset' OR sample_wav_path IS NOT NULL)` |
 | `config_json` | `TEXT` | Objeto JSON serializado | `NOT NULL DEFAULT '{}'` | Parámetros específicos del motor (`speed`, `voice_code`, `stability`) |
 | `created_at` | `TEXT` | ISO-8601 UTC | `NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))` | Fecha de alta |
@@ -178,6 +185,7 @@ erDiagram
 | `total_duration_ms` | `INTEGER` | Milisegundos (`>= 0`) | `NOT NULL DEFAULT 0 CHECK (total_duration_ms >= 0)` | Duración exacta de `dialogue_master.wav` |
 | `master_audio_path` | `TEXT` | Ruta relativa a `.wav` | `NULL` en `draft` | Se llena al concluir el Flujo 2 |
 | `status` | `TEXT` | `'draft' \| 'audio_ready' \| 'scenes_ready' \| 'rendered' \| 'failed'` | `NOT NULL DEFAULT 'draft' CHECK(...)` | Estado en la máquina de estados del proyecto |
+| `brief_json` | `TEXT` | Objeto JSON serializado (`VideoBrief`) | `NULL` permitido (migración `0004`) | Brief creativo, casting resuelto y figuras seleccionadas |
 | `created_at` | `TEXT` | ISO-8601 UTC | `NOT NULL` | Timestamp de creación |
 | `updated_at` | `TEXT` | ISO-8601 UTC | `NOT NULL` | Última modificación |
 
