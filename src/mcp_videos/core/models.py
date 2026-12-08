@@ -81,6 +81,87 @@ class RenderStatus(StrEnum):
     FAILED = "failed"
 
 
+class WordSource(StrEnum):
+    """Provenance of a word timestamp (migracion 0003).
+
+    ``provider``/``tts_boundary`` are real timings returned by the TTS
+    provider (e.g. ElevenLabs ``/with-timestamps``); ``whisper`` comes from
+    faster-whisper ASR; ``interpolated`` is the deterministic fallback.
+    """
+
+    PROVIDER = "provider"
+    TTS_BOUNDARY = "tts_boundary"
+    WHISPER = "whisper"
+    INTERPOLATED = "interpolated"
+
+
+# Backwards-friendly aliases
+AlignmentSource = WordSource
+WordTimestampSource = WordSource
+
+_FORBIDDEN_CONFIG_KEYS = frozenset(
+    {
+        "apikey",
+        "xiapikey",
+        "elevenlabsapikey",
+        "openaiapikey",
+        "accesstoken",
+        "authtoken",
+        "bearertoken",
+        "token",
+        "auth",
+        "authorization",
+        "secret",
+        "secretkey",
+        "clientsecret",
+        "password",
+        "passwd",
+        "credential",
+        "credentials",
+        "privatekey",
+    }
+)
+
+
+def _normalize_config_key(key: object) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key).casefold())
+
+
+def _find_forbidden_config_key(value: object) -> str | None:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            normalized = _normalize_config_key(key)
+            if (
+                normalized in _FORBIDDEN_CONFIG_KEYS
+                or "apikey" in normalized
+                or "secret" in normalized
+                or "password" in normalized
+                or "accesstoken" in normalized
+                or "authtoken" in normalized
+            ):
+                return str(key)
+            found = _find_forbidden_config_key(nested)
+            if found is not None:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found = _find_forbidden_config_key(item)
+            if found is not None:
+                return found
+    return None
+
+
+def validate_voice_config_no_secrets(config: object) -> None:
+    """Reject credentials persisted in ``voices.config_json`` (secrets belong in env)."""
+
+    forbidden = _find_forbidden_config_key(config)
+    if forbidden is not None:
+        raise ValueError(
+            "config_json no puede contener credenciales "
+            f"({forbidden!r}); las claves deben inyectarse por variables de entorno"
+        )
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -120,7 +201,9 @@ class VoiceProfile(DomainModel):
                 raise ValueError("config_json debe contener JSON válido") from exc
             if not isinstance(parsed, dict):
                 raise ValueError("config_json debe contener un objeto JSON")
-            return parsed
+            value = parsed
+        if isinstance(value, dict):
+            validate_voice_config_no_secrets(value)
         return value
 
     @model_validator(mode="after")
@@ -163,6 +246,15 @@ class DialogueLine(DomainModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(gt=0)
     audio_path: str | None = None
+    engine_actual: str | None = None
+    fallback_reason: str | None = None
+
+    @field_validator("engine_actual", mode="before")
+    @classmethod
+    def _coerce_engine_actual(cls, value: object) -> object:
+        if isinstance(value, VoiceEngine):
+            return value.value
+        return value
 
     @field_validator("text_content")
     @classmethod
@@ -188,6 +280,7 @@ class WordTimestamp(DomainModel):
     start_ms: int = Field(ge=0)
     end_ms: int = Field(gt=0)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    source: WordSource = WordSource.INTERPOLATED
 
     @field_validator("word")
     @classmethod
@@ -220,6 +313,7 @@ class Scene(DomainModel):
         validation_alias=AliasChoices("validation_errors", "validation_errors_json"),
     )
     rendered_clip_path: str | None = None
+    html_sha256: str | None = None
     updated_at: datetime = Field(default_factory=_utc_now)
 
     @field_validator("validation_errors", mode="before")
@@ -458,6 +552,7 @@ __all__ = [
     "PAUSE_AFTER_MIN_MS",
     "SLUG_RE",
     "SUPPORTED_FPS",
+    "AlignmentSource",
     "DialogueLine",
     "DialogueTimeline",
     "DomainModel",
@@ -474,9 +569,12 @@ __all__ = [
     "VoiceEngine",
     "VoiceMode",
     "VoiceProfile",
+    "WordSource",
     "WordTimestamp",
+    "WordTimestampSource",
     "compute_dialogue_timeline",
     "frame_to_time_ms",
     "total_frames_for_duration",
     "validate_scenes_timeline_coverage",
+    "validate_voice_config_no_secrets",
 ]

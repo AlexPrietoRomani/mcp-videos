@@ -79,13 +79,17 @@ def _render_job_from_row(row: sqlite3.Row) -> RenderJob:
 def _insert_line(conn: sqlite3.Connection, line: DialogueLine) -> DialogueLine:
     if line.audio_path is None or not line.audio_path.strip():
         raise ValueError("audio_path es obligatorio para persistir una linea de dialogo")
+    _engine_actual = line.engine_actual
+    engine_actual = _engine_actual.value if hasattr(_engine_actual, "value") else _engine_actual
+    if engine_actual is not None:
+        engine_actual = str(engine_actual)
     cursor = conn.execute(
         """
         INSERT INTO dialogue_lines (
             project_id, line_index, voice_id, speaker_label, text_content,
-            pause_after_ms, start_ms, end_ms, audio_path
+            pause_after_ms, start_ms, end_ms, audio_path, engine_actual, fallback_reason
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             line.project_id,
@@ -97,6 +101,8 @@ def _insert_line(conn: sqlite3.Connection, line: DialogueLine) -> DialogueLine:
             line.start_ms,
             line.end_ms,
             line.audio_path,
+            engine_actual,
+            line.fallback_reason,
         ),
     )
     return line.model_copy(update={"id": int(cursor.lastrowid)})
@@ -111,12 +117,14 @@ def _insert_words(
     for timestamp in timestamps:
         if timestamp.line_id is not None and timestamp.line_id != line_id:
             raise ValueError("line_id de WordTimestamp no coincide con la linea destino")
+        _source = timestamp.source
+        source_value = _source.value if hasattr(_source, "value") else str(_source)
         cursor = conn.execute(
             """
             INSERT INTO word_timestamps (
-                line_id, word_index, word, start_ms, end_ms, confidence
+                line_id, word_index, word, start_ms, end_ms, confidence, source
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 line_id,
@@ -125,6 +133,7 @@ def _insert_words(
                 timestamp.start_ms,
                 timestamp.end_ms,
                 timestamp.confidence,
+                source_value,
             ),
         )
         inserted.append(
@@ -382,6 +391,30 @@ class DialogueRepository:
             conn.execute("DELETE FROM dialogue_lines WHERE project_id = ?", (project_id,))
             return [_insert_line(conn, line) for line in lines if line.project_id == project_id]
 
+    def update_line_provenance(
+        self,
+        line_id: int,
+        *,
+        engine_actual: str | None = None,
+        fallback_reason: str | None = None,
+    ) -> DialogueLine:
+        """Persist synthesis provenance for one line."""
+
+        _engine = engine_actual.value if hasattr(engine_actual, "value") else engine_actual
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE dialogue_lines SET engine_actual = ?, fallback_reason = ? WHERE id = ?",
+                (str(_engine) if _engine is not None else None, fallback_reason, line_id),
+            )
+            if cursor.rowcount == 0:
+                raise DialogueLineNotFoundError(f"Linea de dialogo no registrada: {line_id}")
+            row = conn.execute("SELECT * FROM dialogue_lines WHERE id = ?", (line_id,)).fetchone()
+        assert row is not None
+        return _line_from_row(row)
+
+    # Alias used by some callers
+    set_line_provenance = update_line_provenance
+
     def get_line(self, line_id: int) -> DialogueLine | None:
         """Return one dialogue line by its surrogate id."""
 
@@ -491,9 +524,9 @@ class SceneRepository:
                 INSERT INTO scenes (
                     project_id, scene_index, title, start_ms, end_ms, html_path,
                     prompt_used, validation_status, validation_errors_json,
-                    rendered_clip_path, updated_at
+                    rendered_clip_path, html_sha256, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (project_id, scene_index) DO UPDATE SET
                     title = excluded.title,
                     start_ms = excluded.start_ms,
@@ -503,6 +536,7 @@ class SceneRepository:
                     validation_status = excluded.validation_status,
                     validation_errors_json = excluded.validation_errors_json,
                     rendered_clip_path = excluded.rendered_clip_path,
+                    html_sha256 = COALESCE(excluded.html_sha256, scenes.html_sha256),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -516,6 +550,7 @@ class SceneRepository:
                     ValidationStatus(scene.validation_status).value,
                     scene.validation_errors_json,
                     scene.rendered_clip_path,
+                    scene.html_sha256,
                     _utc_iso(scene.updated_at),
                 ),
             )

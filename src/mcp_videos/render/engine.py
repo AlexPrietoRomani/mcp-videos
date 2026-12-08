@@ -6,6 +6,7 @@ import contextlib
 import os
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -279,6 +280,8 @@ class DeterministicRenderEngine:
         temporary_output = output_path.with_name(f".{output_path.name}.{job.id}.tmp.mp4")
         subtitles_path: Path | None = None
         process: subprocess.Popen[bytes] | None = None
+        stderr_chunks: list[bytes] = []
+        stderr_reader: threading.Thread | None = None
 
         try:
             self.jobs.update_progress(job.id, 0, status=RenderStatus.RUNNING)
@@ -296,6 +299,10 @@ class DeterministicRenderEngine:
             )
             process = self._start_ffmpeg(command)
             assert process.stdin is not None
+            # Drain stderr concurrently from the moment FFmpeg starts so a
+            # full pipe (>64 KiB) can never deadlock stdin/stdout or defeat
+            # the wait(timeout=...) below.
+            stderr_chunks, stderr_reader = self._start_stderr_thread(process)
 
             def report_progress(rendered_frames: int) -> None:
                 self.jobs.update_progress(job.id, rendered_frames)
@@ -308,8 +315,10 @@ class DeterministicRenderEngine:
                 report_progress,
             )
             process.stdin.close()
-            stderr = self._read_process_stderr(process)
             returncode = process.wait(timeout=DEFAULT_FFMPEG_TIMEOUT_S)
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=5)
+            stderr = self._join_stderr_chunks(stderr_chunks, process)
             if returncode != 0:
                 raise RenderEngineError(
                     f"FFmpeg falló con código {returncode}: {stderr.strip()[-1200:]}"
@@ -332,6 +341,8 @@ class DeterministicRenderEngine:
         except Exception as exc:
             if process is not None:
                 self._abort_process(process)
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=2)
             with contextlib.suppress(FileNotFoundError):
                 temporary_output.unlink()
             with contextlib.suppress(Exception):
@@ -417,7 +428,61 @@ class DeterministicRenderEngine:
             raise RenderEngineError(f"no se pudo iniciar FFmpeg: {exc}") from exc
 
     @staticmethod
+    def _start_stderr_thread(
+        process: subprocess.Popen[bytes],
+    ) -> tuple[list[bytes], threading.Thread]:
+        """Start a daemon thread draining ``process.stderr`` into a chunk list."""
+
+        chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            if process.stderr is None:
+                return
+            try:
+                while True:
+                    chunk = process.stderr.read(8192)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            except (OSError, ValueError):
+                return
+
+        reader = threading.Thread(target=_drain_stderr, daemon=True, name="ffmpeg-stderr")
+        reader.start()
+        return chunks, reader
+
+    # Aliases for discoverability
+    _start_stderr_reader = _start_stderr_thread
+    start_stderr_thread = _start_stderr_thread
+
+    @staticmethod
+    def _join_stderr_chunks(
+        chunks: list[bytes], process: subprocess.Popen[bytes] | None = None
+    ) -> str:
+        detail = b"".join(chunks).decode("utf-8", errors="replace")
+        if process is not None and process.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                process.stderr.close()
+        return detail
+
+    @staticmethod
+    def _run_process_with_stderr_thread(
+        process: subprocess.Popen[bytes], *, timeout_s: float
+    ) -> tuple[int, str]:
+        """Wait for ``process`` with timeout while draining stderr in a thread."""
+
+        chunks, reader = DeterministicRenderEngine._start_stderr_thread(process)
+        returncode = process.wait(timeout=timeout_s)
+        reader.join(timeout=5)
+        return returncode, DeterministicRenderEngine._join_stderr_chunks(chunks, process)
+
+    # Public alias
+    run_process_with_stderr_thread = _run_process_with_stderr_thread
+
+    @staticmethod
     def _read_process_stderr(process: subprocess.Popen[bytes]) -> str:
+        """Legacy blocking read; prefer :meth:`_start_stderr_thread` in pipelines."""
+
         if process.stderr is None:
             return ""
         try:
