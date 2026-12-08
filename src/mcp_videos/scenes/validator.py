@@ -49,6 +49,7 @@ _HEAD_OPEN_RE = re.compile(r"<head\b[^>]*>", flags=re.IGNORECASE)
 _HTML_OPEN_RE = re.compile(r"<html\b[^>]*>", flags=re.IGNORECASE)
 _DOCTYPE_RE = re.compile(r"^\s*<!doctype\b[^>]*>", flags=re.IGNORECASE)
 _CLOCK_RE = re.compile(r"__setFrameTime\s*(?:=|:)", flags=re.IGNORECASE)
+_COMPOSITION_ID_RE = re.compile(r"data-composition-id\s*=", flags=re.IGNORECASE)
 _HARNESS_CACHE: str | None = None
 
 
@@ -92,6 +93,7 @@ class ValidationResult:
     duration_ms: int = 0
     checked_times_ms: list[float] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    iso_line_problems: list[str] = field(default_factory=list)
 
     @property
     def valid(self) -> bool:
@@ -116,6 +118,7 @@ class ValidationResult:
             "duration_ms": self.duration_ms,
             "checked_times_ms": list(self.checked_times_ms),
             "validation_errors": list(self.errors),
+            "iso_line_problems": list(self.iso_line_problems),
         }
 
 
@@ -140,6 +143,12 @@ def html_declares_clock(html: str) -> bool:
     """Whether the document already assigns its own ``__setFrameTime``."""
 
     return _CLOCK_RE.search(html) is not None
+
+
+def is_hyperframes_composition(html: str) -> bool:
+    """Indica si el documento HTML declara una composición HyperFrames."""
+
+    return _COMPOSITION_ID_RE.search(html) is not None
 
 
 def needs_harness(html: str) -> bool:
@@ -216,6 +225,26 @@ def find_chromium_executable() -> str | None:
         resolved = shutil.which(binary)
         if resolved:
             return resolved
+
+    # Búsqueda en rutas de instalación de Playwright en Windows y Linux
+    roots = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "ms-playwright",
+        Path.home() / ".cache" / "ms-playwright",
+    ]
+    patterns = (
+        "chromium-*/chrome-win64/chrome.exe",
+        "chromium_headless_shell-*/chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chromium-*/chrome-linux/chrome",
+        "chromium_headless_shell-*/chrome-linux/chrome",
+    )
+    for root in roots:
+        if root.is_dir():
+            for pat in patterns:
+                matches = sorted(root.glob(pat), reverse=True)
+                for match in matches:
+                    if match.is_file():
+                        return str(match)
+
     return None
 
 
@@ -298,6 +327,7 @@ class SceneValidator:
         manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
         words: Sequence[object] | None = None,
         scene_start_ms: int = 0,
+        check_iso_lines: bool | None = None,
     ) -> ValidationResult:
         """Instrument ``html`` and validate it at ``t=0``, ``t=dur/2`` and ``t=dur``.
 
@@ -331,6 +361,8 @@ class SceneValidator:
                     manifest=resolved_manifest,
                     words=words,
                     scene_start_ms=scene_start_ms,
+                    check_iso_lines=check_iso_lines,
+                    raw_html=prepared,
                 )
         else:
             target = Path(html_path).expanduser()
@@ -346,6 +378,8 @@ class SceneValidator:
                 manifest=resolved_manifest,
                 words=words,
                 scene_start_ms=scene_start_ms,
+                check_iso_lines=check_iso_lines,
+                raw_html=prepared,
             )
 
         if resolved_manifest is not None:
@@ -360,6 +394,7 @@ class SceneValidator:
         duration_ms: int,
         width: int | None = None,
         height: int | None = None,
+        check_iso_lines: bool | None = None,
     ) -> ValidationResult:
         """Read, instrument and validate an existing scene file."""
 
@@ -373,6 +408,7 @@ class SceneValidator:
             html_path=target,
             width=width,
             height=height,
+            check_iso_lines=check_iso_lines,
         )
 
     def _validate_file(
@@ -385,6 +421,8 @@ class SceneValidator:
         manifest: SceneManifest | None = None,
         words: Sequence[object] | None = None,
         scene_start_ms: int = 0,
+        check_iso_lines: bool | None = None,
+        raw_html: str | None = None,
     ) -> ValidationResult:
         times = [0.0, duration_ms / 2.0, float(duration_ms)]
         result = ValidationResult(duration_ms=duration_ms, checked_times_ms=list(times))
@@ -421,6 +459,27 @@ class SceneValidator:
                         words=words,
                         scene_start_ms=scene_start_ms,
                     )
+                    html_source = raw_html or ""
+                    if not html_source and scene_path.is_file():
+                        with contextlib.suppress(OSError):
+                            html_source = scene_path.read_text(encoding="utf-8")
+
+                    should_check_iso = check_iso_lines is True or (
+                        check_iso_lines is None
+                        and (
+                            'data-audit-lines="1"' in html_source
+                            or 'data-audit-lines="true"' in html_source
+                            or ".iso-plate" in html_source
+                            or 'class="iso-plate"' in html_source
+                        )
+                    )
+                    if should_check_iso:
+                        self._audit_iso_lines(
+                            page,
+                            result,
+                            check_iso_lines=check_iso_lines,
+                            raw_html=html_source,
+                        )
 
                 with contextlib.suppress(PlaywrightError):
                     context.close()
@@ -429,6 +488,52 @@ class SceneValidator:
 
         result.errors = _deduplicate(result.errors)
         return result
+
+    def _audit_iso_lines(
+        self,
+        page: Any,
+        result: ValidationResult,
+        *,
+        check_iso_lines: bool | None = None,
+        raw_html: str = "",
+    ) -> None:
+        try:
+            has_target = page.evaluate(
+                """() => Boolean(document.querySelector(".iso-plate, .iso-svg"))"""
+            )
+            if not has_target:
+                return
+
+            from mcp_videos.scenes.anatomy_kit import load_line_ends_script
+
+            page.evaluate(load_line_ends_script())
+            selector = page.evaluate(
+                """() => document.querySelector(".iso-plate") ? ".iso-plate" : ".iso-svg" """
+            )
+            audit_result = page.evaluate(
+                f"""() => {{
+                    if (typeof window.lineEnds !== 'function') return null;
+                    try {{
+                        return window.lineEnds({{ select: '{selector}', tolerance: 1.5 }});
+                    }} catch (e) {{
+                        return {{ error: String(e) }};
+                    }}
+                }}"""
+            )
+            if audit_result and isinstance(audit_result, dict):
+                problems = audit_result.get("problems") or []
+                strict = (
+                    check_iso_lines is True
+                    or 'data-audit-lines="1"' in raw_html
+                    or 'data-audit-lines="true"' in raw_html
+                )
+                for item in problems:
+                    prob_str = f"iso-line flotante: {item}" if isinstance(item, dict) else str(item)
+                    result.iso_line_problems.append(prob_str)
+                    if strict:
+                        result.errors.append(prob_str)
+        except PlaywrightError as exc:
+            result.errors.append(f"iso_lines: {_normalize_message(exc)}")
 
     @staticmethod
     def _make_pageerror_handler(result: ValidationResult) -> Any:
@@ -480,13 +585,29 @@ class SceneValidator:
         scene_start_ms: int = 0,
     ) -> None:
         try:
-            has_clock = bool(page.evaluate("typeof window.__setFrameTime === 'function'"))
+            contracts = page.evaluate(
+                """
+                () => ({
+                    hasClock: typeof window.__setFrameTime === 'function',
+                    hasTimeline: Boolean(
+                        window.__timelines &&
+                        typeof window.__timelines["main"] === 'object' &&
+                        window.__timelines["main"] !== null
+                    ),
+                })
+                """
+            )
         except PlaywrightError as exc:
             result.errors.append(f"clock: {_normalize_message(exc)}")
             return
 
-        if not has_clock:
-            result.errors.append("window.__setFrameTime no está definido")
+        has_clock = bool(contracts.get("hasClock"))
+        has_timeline = bool(contracts.get("hasTimeline"))
+
+        if not has_clock and not has_timeline:
+            result.errors.append(
+                "window.__setFrameTime ni window.__timelines['main'] están definidos"
+            )
             return
 
         try:
@@ -513,11 +634,19 @@ class SceneValidator:
                 page.evaluate(
                     """
                     (timeMs) => {
-                      const setter = window.__setFrameTime;
-                      if (typeof setter !== 'function') {
-                        throw new Error('window.__setFrameTime no es una función');
+                      if (typeof window.__setFrameTime === 'function') {
+                        return window.__setFrameTime(timeMs);
                       }
-                      return setter(timeMs);
+                      if (
+                        window.__timelines &&
+                        window.__timelines["main"] &&
+                        typeof window.__timelines["main"].seek === 'function'
+                      ) {
+                        return window.__timelines["main"].seek(timeMs / 1000.0);
+                      }
+                      throw new Error(
+                        'Ni window.__setFrameTime ni window.__timelines["main"].seek existen'
+                      );
                     }
                     """,
                     time_ms,
@@ -618,6 +747,7 @@ class SceneValidator:
         html_content: str | None = None,
         manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
         words: Sequence[object] | None = None,
+        check_iso_lines: bool | None = None,
     ) -> Scene:
         """Validate an already persisted scene and update its repository gate.
 
@@ -646,7 +776,6 @@ class SceneValidator:
         resolved_manifest = resolve_manifest(manifest, html_path=scene_path)
         width = project.width if project is not None else self.width
         height = project.height if project is not None else self.height
-
         if resolved_manifest is not None:
             result = self.validate_html(
                 prepared,
@@ -657,6 +786,7 @@ class SceneValidator:
                 manifest=resolved_manifest,
                 words=words,
                 scene_start_ms=scene.start_ms,
+                check_iso_lines=check_iso_lines,
             )
             if not result.valid:
                 raise ManifestValidationError(result.errors)
@@ -672,6 +802,7 @@ class SceneValidator:
                 html_path=scene_path,
                 width=width,
                 height=height,
+                check_iso_lines=check_iso_lines,
             )
             html_sha256 = compute_html_sha256(prepared) if result.valid else None
 
@@ -706,6 +837,7 @@ class SceneValidator:
         workspace: WorkspaceManager | None = None,
         manifest: SceneManifest | Mapping[str, Any] | str | Path | None = None,
         words: Sequence[object] | None = None,
+        check_iso_lines: bool | None = None,
     ) -> Scene:
         """Write a scene into its workspace, validate it and persist the result.
 
@@ -777,6 +909,7 @@ class SceneValidator:
                 html_path=scene_path,
                 width=width,
                 height=height,
+                check_iso_lines=check_iso_lines,
             )
         except Exception as exc:
             result = ValidationResult(
@@ -869,6 +1002,7 @@ __all__ = [
     "html_declares_clock",
     "inject_harness",
     "inject_harness_into_html",
+    "is_hyperframes_composition",
     "load_harness_script",
     "needs_harness",
     "prepare_scene_html",

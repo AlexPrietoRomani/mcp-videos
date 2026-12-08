@@ -159,17 +159,22 @@ def render_project_video(
     image_format: str | None = None,
     jpeg_quality: int | None = None,
     parallel_workers: int | None = None,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """Render validated scenes frame-by-frame at the project FPS into final.mp4.
 
     ``fps`` optionally overrides and persists the project frame rate before render.
     ``image_format``/``jpeg_quality``/``parallel_workers`` (SF7.3) ajustan la
     captura Chromium sin cambiar el defecto PNG mono-worker.
+    ``backend`` chooses between 'auto', 'hyperframes' or 'playwright'.
     """
 
     try:
         orchestrator = get_orchestrator()
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {
+            "burn_subtitles": burn_subtitles,
+            "backend": backend,
+        }
         if fps is not None:
             kwargs["fps"] = fps
         if image_format is not None:
@@ -178,10 +183,21 @@ def render_project_video(
             kwargs["jpeg_quality"] = jpeg_quality
         if parallel_workers is not None:
             kwargs["parallel_workers"] = parallel_workers
-        return orchestrator.render_project(
-            project_id,
-            burn_subtitles=burn_subtitles,
-            **kwargs,
+        return orchestrator.render_project(project_id, **kwargs)
+    except Exception as error:
+        return _error_payload(error)
+
+
+@mcp.tool()
+def audit_project_visuals(
+    project_id: str,
+    backend: str = "auto",
+) -> dict[str, Any]:
+    """Audita las escenas visuales y la composición HyperFrames o Playwright."""
+    try:
+        return get_orchestrator().audit_project_visuals(
+            project_id=project_id,
+            backend=backend,  # type: ignore[arg-type]
         )
     except Exception as error:
         return _error_payload(error)
@@ -199,6 +215,7 @@ if __name__ == "__main__":
 
 __all__ = [
     "FastMCP",
+    "audit_project_visuals",
     "create_project",
     "get_orchestrator",
     "list_voices",
