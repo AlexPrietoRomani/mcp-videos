@@ -62,6 +62,12 @@ def _filter_value(value: object) -> str:
     return str(raw).strip().casefold()
 
 
+def _serialize_script_json(value: object) -> str | None:
+    """Serializa un plan de guion (str, mapping, secuencia o modelo) a JSON."""
+
+    return _serialize_brief_json(value)
+
+
 def _serialize_brief_json(value: object) -> str | None:
     """Serializa un brief (str, mapping, secuencia o modelo) a JSON persistible."""
 
@@ -286,9 +292,9 @@ class ProjectRepository:
                 INSERT INTO projects (
                     id, title, description, width, height, fps,
                     total_duration_ms, master_audio_path, status, brief_json,
-                    created_at, updated_at
+                    script_json, script_approved, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project.id,
@@ -301,6 +307,8 @@ class ProjectRepository:
                     project.master_audio_path,
                     project.status.value,
                     _serialize_brief_json(project.brief_json),
+                    _serialize_script_json(project.script_json),
+                    int(bool(project.script_approved)),
                     _utc_iso(project.created_at),
                     _utc_iso(project.updated_at),
                 ),
@@ -318,9 +326,9 @@ class ProjectRepository:
                 INSERT INTO projects (
                     id, title, description, width, height, fps,
                     total_duration_ms, master_audio_path, status, brief_json,
-                    created_at, updated_at
+                    script_json, script_approved, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     title = excluded.title,
                     description = excluded.description,
@@ -331,6 +339,8 @@ class ProjectRepository:
                     master_audio_path = excluded.master_audio_path,
                     status = excluded.status,
                     brief_json = excluded.brief_json,
+                    script_json = excluded.script_json,
+                    script_approved = excluded.script_approved,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -344,6 +354,8 @@ class ProjectRepository:
                     project.master_audio_path,
                     project.status.value,
                     _serialize_brief_json(project.brief_json),
+                    _serialize_script_json(project.script_json),
+                    int(bool(project.script_approved)),
                     _utc_iso(project.created_at),
                     _utc_iso(project.updated_at),
                 ),
@@ -404,6 +416,8 @@ class ProjectRepository:
                        master_audio_path = ?,
                        status = ?,
                        brief_json = ?,
+                       script_json = ?,
+                       script_approved = ?,
                        updated_at = ?
                  WHERE id = ?
                 """,
@@ -417,6 +431,8 @@ class ProjectRepository:
                     project.master_audio_path,
                     project.status.value,
                     _serialize_brief_json(project.brief_json),
+                    _serialize_script_json(project.script_json),
+                    int(bool(project.script_approved)),
                     _utc_iso(project.updated_at),
                     project.id,
                 ),
@@ -463,6 +479,66 @@ class ProjectRepository:
     # Aliases para el resolvedor de casting de la Fase 8 (SF8.2).
     update_brief = update_brief_json
     set_brief_json = update_brief_json
+
+    def get_script_json(self, project_id: str) -> str | None:
+        """Return the serialized script plan of a project, or ``None`` when unset/missing."""
+
+        project = self.get(project_id)
+        return project.script_json if project is not None else None
+
+    def get_script(self, project_id: str) -> dict[str, object] | None:
+        """Return the parsed script-plan mapping of a project, or ``None`` when unset."""
+
+        raw = self.get_script_json(project_id)
+        if raw is None:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def update_script_plan(
+        self,
+        project_id: str,
+        script_json: object,
+        approved: bool = False,
+    ) -> Project:
+        """Persist the script plan (str/mapping/model) and its approval flag.
+
+        Updating the plan resets approval by default (``approved=False``),
+        mirroring that a newly prepared script still awaits user approval.
+        """
+
+        payload = _serialize_script_json(script_json)
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE projects
+                   SET script_json = ?, script_approved = ?, updated_at = ?
+                 WHERE id = ?
+                """,
+                (payload, int(bool(approved)), _utc_iso(), project_id),
+            )
+            if cursor.rowcount == 0:
+                raise ProjectNotFoundError(f"Proyecto no registrado: {project_id}")
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        assert row is not None
+        return _project_from_row(row)
+
+    def set_script_approved(self, project_id: str, approved: bool = True) -> Project:
+        """Persist the explicit script-approval gate flag (SF9.1)."""
+
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE projects SET script_approved = ?, updated_at = ? WHERE id = ?",
+                (int(bool(approved)), _utc_iso(), project_id),
+            )
+            if cursor.rowcount == 0:
+                raise ProjectNotFoundError(f"Proyecto no registrado: {project_id}")
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        assert row is not None
+        return _project_from_row(row)
 
     def delete(self, project_id: str) -> bool:
         """Delete a project and cascade its lines, words, scenes and jobs."""

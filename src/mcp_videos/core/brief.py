@@ -41,6 +41,20 @@ class BriefVoiceMode(StrEnum):
 VoiceMode = BriefVoiceMode
 
 
+class ScriptSource(StrEnum):
+    """Procedencia del guion: generado desde el tema o aportado por el usuario.
+
+    ``topic``: el guion se redacta a partir del tema del proyecto.
+    ``user_exact``: el usuario aporta su texto literal, sin reescribir palabras.
+    ``user_polish``: el usuario aporta su texto y se permite pulir ritmo oral
+    (muletillas, espacios y división en beats respirables para TTS).
+    """
+
+    TOPIC = "topic"
+    USER_EXACT = "user_exact"
+    USER_POLISH = "user_polish"
+
+
 class ScriptTone(StrEnum):
     """Tono editorial del guion que se genera a partir del brief."""
 
@@ -142,8 +156,12 @@ class VideoBrief(BriefModel):
     palette: VisualPalette = VisualPalette.DARK_NEON
     burn_subtitles: bool = True
     notes: str = ""
+    script_source: ScriptSource = ScriptSource.TOPIC
+    user_script: str | None = None
 
-    @field_validator("voice_mode", "script_tone", "visual_style", "palette", mode="before")
+    @field_validator(
+        "voice_mode", "script_tone", "visual_style", "palette", "script_source", mode="before"
+    )
     @classmethod
     def _normalize_enums(cls, value: object) -> object:
         return _normalize_enum_text(value)
@@ -180,6 +198,19 @@ class VideoBrief(BriefModel):
             return None
         return value
 
+    @field_validator("user_script", mode="before")
+    @classmethod
+    def _validate_user_script_not_empty(cls, value: object) -> object:
+        # Si se suministra user_script (modo usuario) no puede estar vacío; es
+        # opcional aquí porque puede entregarse después, en la preparación
+        # del guion (prepare_and_review_script de SF9.2).
+        if isinstance(value, str) and not value.strip():
+            raise ValueError(
+                "user_script no puede estar vacío cuando se suministra; "
+                "omítalo (None) si aún no tiene el texto del usuario"
+            )
+        return value
+
     @model_validator(mode="after")
     def _validate_brief_invariants(self) -> VideoBrief:
         """Aplica las invariantes de modo, reparto, figuras y figura custom."""
@@ -210,6 +241,15 @@ class VideoBrief(BriefModel):
                 "custom_figure_spec no vacío es obligatorio cuando "
                 "'custom_figure' está en figure_ids"
             )
+        if (
+            self.script_source in (ScriptSource.USER_EXACT, ScriptSource.USER_POLISH)
+            and self.user_script is not None
+            and not self.user_script.strip()
+        ):
+            raise ValueError(
+                "user_script no puede estar vacío cuando script_source es "
+                f"{self.script_source.value!r}"
+            )
         return self
 
 
@@ -218,6 +258,7 @@ __all__ = [
     "AspectRatio",
     "BriefModel",
     "BriefVoiceMode",
+    "ScriptSource",
     "ScriptTone",
     "SpeakerCastSpec",
     "SpeakerGender",

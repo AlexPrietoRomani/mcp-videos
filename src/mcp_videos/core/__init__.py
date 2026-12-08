@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp_videos.core.brief import (
     BriefVoiceMode,
+    ScriptSource,
     ScriptTone,
     SpeakerCastSpec,
     VideoBrief,
@@ -34,6 +35,16 @@ from mcp_videos.core.models import (
     frame_to_time_ms,
     total_frames_for_duration,
     validate_scenes_timeline_coverage,
+)
+from mcp_videos.core.script_planner import (
+    BeatRole,
+    ScriptBeat,
+    ScriptClarityReport,
+    ScriptPlan,
+    audit_script_clarity,
+    estimate_spoken_duration_s,
+    format_script_for_review,
+    parse_user_script,
 )
 
 if TYPE_CHECKING:
@@ -69,6 +80,7 @@ __all__ = [
     "PROJECT_SUBDIRS",
     "SLUG_RE",
     "SUPPORTED_FPS",
+    "BeatRole",
     "BriefVoiceMode",
     "DialogueLine",
     "DialogueTimeline",
@@ -87,6 +99,10 @@ __all__ = [
     "RenderStatus",
     "Scene",
     "SceneGenerationUnavailableError",
+    "ScriptBeat",
+    "ScriptClarityReport",
+    "ScriptPlan",
+    "ScriptSource",
     "ScriptTone",
     "SpeakerCastSpec",
     "TimelineCoverageError",
@@ -101,8 +117,12 @@ __all__ = [
     "WordTimestamp",
     "WorkspaceError",
     "WorkspaceManager",
+    "audit_script_clarity",
     "compute_dialogue_timeline",
+    "estimate_spoken_duration_s",
+    "format_script_for_review",
     "frame_to_time_ms",
+    "parse_user_script",
     "total_frames_for_duration",
     "validate_scenes_timeline_coverage",
 ]

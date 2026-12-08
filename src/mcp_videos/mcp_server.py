@@ -138,6 +138,8 @@ def configure_video_brief(
     palette: str = "dark_neon",
     burn_subtitles: bool = True,
     notes: str = "",
+    script_source: str = "topic",
+    user_script: str | None = None,
 ) -> dict[str, Any]:
     """Configura el brief creativo, resuelve el casting y lo persiste (Fase 8).
 
@@ -145,6 +147,9 @@ def configure_video_brief(
     ``voice_cast`` admite por hablante ``role``, ``gender``
     (female/male/neutral/any), ``accent``, ``mode`` (preset/clone/any),
     ``voice_id`` explícito y ``reference_audio_path`` para clonación.
+    ``script_source`` es ``topic`` (por defecto), ``user_exact`` o
+    ``user_polish``; ``user_script`` opcional se persiste en el brief para
+    entregarlo luego en ``prepare_and_review_script`` (SF9.2).
     """
 
     brief_data: dict[str, Any] = {
@@ -159,11 +164,14 @@ def configure_video_brief(
         "palette": palette,
         "burn_subtitles": burn_subtitles,
         "notes": notes,
+        "script_source": script_source,
     }
     if voice_cast is not None:
         brief_data["voice_cast"] = voice_cast
     if custom_figure_spec is not None:
         brief_data["custom_figure_spec"] = custom_figure_spec
+    if user_script is not None:
+        brief_data["user_script"] = user_script
     try:
         return get_orchestrator().configure_video_brief(project_id, brief_data)
     except Exception as error:

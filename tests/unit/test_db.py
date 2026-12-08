@@ -67,6 +67,8 @@ EXPECTED_COLUMNS = {
         "created_at",
         "updated_at",
         "brief_json",
+        "script_json",
+        "script_approved",
     ],
     "dialogue_lines": [
         "id",
@@ -335,6 +337,7 @@ class TestMigrations:
             "0002_add_edge_tts_engine.sql",
             "0003_provenance_and_scene_hash.sql",
             "0004_voice_metadata_and_brief.sql",
+            "0005_script_plan_and_approval.sql",
         ]
 
     def test_fresh_manager_records_version(self, tmp_path: Path) -> None:
@@ -344,6 +347,7 @@ class TestMigrations:
             "0002_add_edge_tts_engine.sql",
             "0003_provenance_and_scene_hash.sql",
             "0004_voice_metadata_and_brief.sql",
+            "0005_script_plan_and_approval.sql",
         ]
         assert manager.apply_migrations() == []
 

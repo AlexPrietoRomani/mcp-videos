@@ -25,6 +25,7 @@ from pydantic import (
 from mcp_videos.core.brief import (
     AspectRatio,
     BriefVoiceMode,
+    ScriptSource,
     ScriptTone,
     SpeakerCastSpec,
     SpeakerGender,
@@ -291,10 +292,12 @@ class Project(DomainModel):
     master_audio_path: str | None = None
     status: ProjectStatus = ProjectStatus.DRAFT
     brief_json: str | None = None
+    script_json: str | None = None
+    script_approved: bool = False
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)
 
-    @field_validator("brief_json", mode="before")
+    @field_validator("brief_json", "script_json", mode="before")
     @classmethod
     def _serialize_brief_json(cls, value: object) -> object:
         if value is None or isinstance(value, str):
@@ -305,6 +308,16 @@ class Project(DomainModel):
             return json.dumps(value, ensure_ascii=False, sort_keys=True)
         return value
 
+    @field_validator("script_approved", mode="before")
+    @classmethod
+    def _coerce_script_approved(cls, value: object) -> object:
+        # SQLite persiste 0|1 (migración 0005); se acepta también "0"/"1".
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in {"0", "1"}:
+                return normalized == "1"
+        return value
+
     @property
     def brief(self) -> dict[str, Any] | None:
         """Devuelve el brief creativo parseado desde ``brief_json`` cuando existe."""
@@ -313,6 +326,18 @@ class Project(DomainModel):
             return None
         try:
             parsed = json.loads(self.brief_json)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    @property
+    def script(self) -> dict[str, Any] | None:
+        """Devuelve el plan de guion parseado desde ``script_json`` cuando existe."""
+
+        if self.script_json is None:
+            return None
+        try:
+            parsed = json.loads(self.script_json)
         except json.JSONDecodeError:
             return None
         return parsed if isinstance(parsed, dict) else None
@@ -654,6 +679,7 @@ __all__ = [
     "RenderJob",
     "RenderStatus",
     "Scene",
+    "ScriptSource",
     "ScriptTone",
     "SpeakerCastSpec",
     "SpeakerGender",

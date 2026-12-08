@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_videos.config import AppSettings
 from mcp_videos.core.brief import (
+    ScriptSource,
     SpeakerCastSpec,
     VideoBrief,
 )
@@ -254,6 +255,8 @@ class ProjectOrchestrator:
         self,
         project_id: str,
         brief_data: VideoBrief | Mapping[str, Any],
+        user_script: str | None = None,
+        script_source: ScriptSource | str | None = None,
     ) -> dict[str, Any]:
         """Valida un ``VideoBrief``, resuelve el casting y persiste ``brief_json``.
 
@@ -262,6 +265,10 @@ class ProjectOrchestrator:
         explícito, evitando repetir voz mientras queden alternativas sin
         usar. Devuelve ``{project_id, brief, resolved_cast,
         selected_figures}`` con el brief ya resuelto y persistido.
+
+        ``user_script`` (opcional) se acepta aquí para persistirlo en el brief
+        y entregarlo luego a ``prepare_and_review_script`` (SF9.2); cuando se
+        suministra sin ``script_source`` explícito se asume ``user_exact``.
         """
 
         self.projects.get_or_raise(project_id)
@@ -271,6 +278,16 @@ class ProjectOrchestrator:
             brief = VideoBrief.model_validate(dict(brief_data))
         else:
             raise OrchestratorError("brief_data debe ser un VideoBrief o un mapping")
+
+        if user_script is not None or script_source is not None:
+            overrides: dict[str, Any] = {}
+            if user_script is not None:
+                overrides["user_script"] = user_script
+            if script_source is not None:
+                overrides["script_source"] = ScriptSource(script_source).value
+            elif user_script is not None and brief.script_source is ScriptSource.TOPIC:
+                overrides["script_source"] = ScriptSource.USER_EXACT.value
+            brief = VideoBrief.model_validate({**brief.model_dump(mode="json"), **overrides})
 
         voices = self._voices_for_casting()
         specs = self._expand_voice_cast(brief)
