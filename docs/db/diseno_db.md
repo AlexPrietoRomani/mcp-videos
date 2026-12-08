@@ -53,6 +53,8 @@ erDiagram
         TEXT master_audio_path "NULL hasta finalizar Flujo 2"
         TEXT status "draft | audio_ready | scenes_ready | rendered | failed"
         TEXT brief_json "NULL o JSON serializado de VideoBrief (mig. 0004)"
+        TEXT script_json "NULL o JSON serializado de ScriptPlan (mig. 0005)"
+        INTEGER script_approved "0 | 1 (default 0, mig. 0005)"
         TEXT created_at "datetime ISO-8601 UTC"
         TEXT updated_at "datetime ISO-8601 UTC"
     }
@@ -186,6 +188,8 @@ erDiagram
 | `master_audio_path` | `TEXT` | Ruta relativa a `.wav` | `NULL` en `draft` | Se llena al concluir el Flujo 2 |
 | `status` | `TEXT` | `'draft' \| 'audio_ready' \| 'scenes_ready' \| 'rendered' \| 'failed'` | `NOT NULL DEFAULT 'draft' CHECK(...)` | Estado en la máquina de estados del proyecto |
 | `brief_json` | `TEXT` | Objeto JSON serializado (`VideoBrief`) | `NULL` permitido (migración `0004`) | Brief creativo, casting resuelto y figuras seleccionadas |
+| `script_json` | `TEXT` | Objeto JSON serializado (`ScriptPlan`) | `NULL` permitido (migración `0005`) | Plan de guion por beats y reporte de claridad pedagógica |
+| `script_approved` | `INTEGER` | `0 \| 1` | `NOT NULL DEFAULT 0 CHECK (script_approved IN (0, 1))` (migración `0005`) | Puerta de aprobación explícita del guion previa a la síntesis de audio |
 | `created_at` | `TEXT` | ISO-8601 UTC | `NOT NULL` | Timestamp de creación |
 | `updated_at` | `TEXT` | ISO-8601 UTC | `NOT NULL` | Última modificación |
 
