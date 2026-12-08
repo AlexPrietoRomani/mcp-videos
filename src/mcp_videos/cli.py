@@ -357,6 +357,157 @@ def figures(
     _emit(payload, as_json, human or ["No hay figuras en el catálogo."])
 
 
+@app.command("brief")
+def brief(
+    project_id: str | None = typer.Argument(None, help="Slug del proyecto."),
+    project_id_opt: str | None = typer.Option(
+        None, "--project-id", help="Slug del proyecto (alias de la posición)."
+    ),
+    voice_mode: str | None = typer.Option(
+        None, "--voice-mode", help="Modo de voces: monologue (1) o dialogue (>= 2)."
+    ),
+    speakers: int | None = typer.Option(
+        None, "--speakers", "--speaker-count", help="Número de hablantes (>= 1)."
+    ),
+    gender: str | None = typer.Option(
+        None,
+        "--gender",
+        help="Género(s) de casting separados por comas (female/male/neutral/any).",
+    ),
+    accent: str = typer.Option("", "--accent", help="Acento preferido para el casting."),
+    tone: str | None = typer.Option(
+        None,
+        "--tone",
+        "--script-tone",
+        help="Tono del guion: divulgativo_dinamico, academico_riguroso, "
+        "humor_sarcastico, ejecutivo_conciso o storytelling.",
+    ),
+    style: str | None = typer.Option(
+        None,
+        "--style",
+        "--visual-style",
+        help="Estilo visual: graficos_estadisticos, isometrico_3d, "
+        "motion_graphics_2d, diagramas_flujo o mixto.",
+    ),
+    figures: str | None = typer.Option(
+        None, "--figures", help="figure_ids del catálogo separados por comas."
+    ),
+    custom_figure: str | None = typer.Option(
+        None,
+        "--custom-figure",
+        "--custom-figure-spec",
+        help="Especificación libre para custom_figure.",
+    ),
+    language: str = typer.Option("es", "--language", help="Idioma del brief."),
+    aspect_ratio: str = typer.Option(
+        "9:16", "--aspect-ratio", help="Formato (9:16, 16:9, 1:1, 4:5)."
+    ),
+    target_duration_s: int = typer.Option(
+        35, "--target-duration-s", "--duration-s", help="Duración objetivo en segundos."
+    ),
+    palette: str = typer.Option(
+        "dark_neon",
+        "--palette",
+        help="Paleta: dark_neon, editorial_claro o cientifico_3b1b.",
+    ),
+    burn_subtitles: bool = typer.Option(
+        True, "--burn-subtitles/--no-burn-subtitles", help="Quema subtítulos en el MP4."
+    ),
+    notes: str = typer.Option("", "--notes", help="Notas creativas libres."),
+    voice_ids: str | None = typer.Option(
+        None, "--voice-ids", help="voice_id explícitos por hablante, separados por comas."
+    ),
+    show: bool = typer.Option(False, "--show", help="Muestra el brief persistido."),
+    as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
+) -> None:
+    """Configura el brief creativo de un proyecto o lo consulta con --show."""
+    target_project_id = project_id or project_id_opt
+    if not target_project_id:
+        _abort(typer.BadParameter("Debe indicar el slug del proyecto."))
+        return
+
+    orchestrator = get_orchestrator()
+    if show:
+        try:
+            stored = orchestrator.get_project_brief(target_project_id)
+        except Exception as error:
+            _abort(error)
+            return
+        payload: dict[str, Any] = (
+            stored if stored is not None else {"project_id": target_project_id, "brief": None}
+        )
+        human = (
+            [f"Brief de {target_project_id}: {stored}"]
+            if stored is not None
+            else [f"El proyecto {target_project_id} aún no tiene brief configurado."]
+        )
+        _emit(payload, as_json, human)
+        return
+
+    speaker_count = speakers if speakers is not None else 1
+    resolved_voice_mode = voice_mode or ("monologue" if speaker_count == 1 else "dialogue")
+
+    genders = [item.strip().casefold() for item in (gender or "").split(",") if item.strip()]
+    explicit_ids = [item.strip() for item in (voice_ids or "").split(",") if item.strip()]
+    voice_cast: list[dict[str, Any]] = []
+    if genders or explicit_ids:
+        roles = ["Narrador", "Invitado"]
+        for index in range(speaker_count):
+            spec: dict[str, Any] = {
+                "role": roles[index] if index < len(roles) else f"Participante {index + 1}",
+                "gender": genders[index] if index < len(genders) else "any",
+            }
+            if accent:
+                spec["accent"] = accent
+            if index < len(explicit_ids):
+                spec["voice_id"] = explicit_ids[index]
+            voice_cast.append(spec)
+
+    figure_ids = [item.strip() for item in (figures or "").split(",") if item.strip()]
+    if custom_figure and "custom_figure" not in figure_ids:
+        figure_ids.append("custom_figure")
+
+    brief_data: dict[str, Any] = {
+        "voice_mode": resolved_voice_mode,
+        "speaker_count": speaker_count,
+        "language": language,
+        "aspect_ratio": aspect_ratio,
+        "target_duration_s": target_duration_s,
+        "palette": palette,
+        "burn_subtitles": burn_subtitles,
+        "notes": notes,
+        "figure_ids": figure_ids,
+    }
+    if tone is not None:
+        brief_data["script_tone"] = tone
+    if style is not None:
+        brief_data["visual_style"] = style
+    if voice_cast:
+        brief_data["voice_cast"] = voice_cast
+    if custom_figure is not None:
+        brief_data["custom_figure_spec"] = custom_figure
+
+    try:
+        payload = orchestrator.configure_video_brief(target_project_id, brief_data)
+    except Exception as error:
+        _abort(error)
+        return
+    cast_lines = [
+        f"  {member.get('role')}: {member.get('voice_id')}"
+        f" ({member.get('gender')}/{member.get('accent', '')})"
+        for member in payload.get("resolved_cast", [])
+    ]
+    _emit(
+        payload,
+        as_json,
+        [
+            f"Brief configurado para {payload.get('project_id', target_project_id)}.",
+            *cast_lines,
+            "figuras: " + ", ".join(figure_ids),
+        ],
+    )
+
+
 @app.command("register-voice")
 def register_voice(
     voice_id: str = typer.Option(..., "--voice-id", help="Slug canonico de la voz."),

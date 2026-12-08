@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_videos.config import AppSettings
+from mcp_videos.core.brief import (
+    SpeakerCastSpec,
+    VideoBrief,
+)
 from mcp_videos.core.models import (
     LanguageCode,
     Project,
@@ -19,6 +23,7 @@ from mcp_videos.core.models import (
     VoiceEngine,
     VoiceGender,
     VoiceMode,
+    VoiceProfile,
     validate_scenes_timeline_coverage,
 )
 from mcp_videos.core.workspace import WorkspaceManager
@@ -29,6 +34,7 @@ from mcp_videos.db.repositories import (
     SceneRepository,
     VoiceRepository,
 )
+from mcp_videos.scenes.figure_catalog import get_figure
 
 if TYPE_CHECKING:
     from mcp_videos.audio.aligner import WordAligner
@@ -243,6 +249,213 @@ class ProjectOrchestrator:
             payload["voice_id"] = voice.id
             payloads.append(payload)
         return payloads
+
+    def configure_video_brief(
+        self,
+        project_id: str,
+        brief_data: VideoBrief | Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Valida un ``VideoBrief``, resuelve el casting y persiste ``brief_json``.
+
+        El resolvedor asigna a cada hablante una voz concreta del catálogo
+        según rol, género, acento, modo (preset/clone) o ``voice_id``
+        explícito, evitando repetir voz mientras queden alternativas sin
+        usar. Devuelve ``{project_id, brief, resolved_cast,
+        selected_figures}`` con el brief ya resuelto y persistido.
+        """
+
+        self.projects.get_or_raise(project_id)
+        if isinstance(brief_data, VideoBrief):
+            brief = VideoBrief.model_validate(brief_data.model_dump(mode="json"))
+        elif isinstance(brief_data, Mapping):
+            brief = VideoBrief.model_validate(dict(brief_data))
+        else:
+            raise OrchestratorError("brief_data debe ser un VideoBrief o un mapping")
+
+        voices = self._voices_for_casting()
+        specs = self._expand_voice_cast(brief)
+        resolved_cast, resolved_specs = self._resolve_speaker_cast(brief, specs, voices)
+
+        resolved_brief = VideoBrief.model_validate(
+            {
+                **brief.model_dump(mode="json"),
+                "voice_cast": [spec.model_dump(mode="json") for spec in resolved_specs],
+            }
+        )
+        self.projects.update_brief_json(project_id, resolved_brief)
+        persisted = self.projects.get_brief(project_id) or resolved_brief.model_dump(mode="json")
+        selected_figures = [
+            spec.model_dump(mode="json")
+            for figure_id in resolved_brief.figure_ids
+            if (spec := get_figure(figure_id)) is not None
+        ]
+        return {
+            "project_id": project_id,
+            "brief": persisted,
+            "resolved_cast": resolved_cast,
+            "selected_figures": selected_figures,
+        }
+
+    def get_project_brief(self, project_id: str) -> dict[str, Any] | None:
+        """Devuelve el brief persistido del proyecto, o ``None`` si falta aún."""
+
+        project = self.projects.get(project_id)
+        if project is None:
+            return None
+        return project.brief
+
+    def _voices_for_casting(self) -> list[VoiceProfile]:
+        """Devuelve el catálogo de voces, sembrándolo si está completamente vacío."""
+
+        voices = self.voice_registry.list_voices()
+        if not voices:
+            self.voice_registry.seed_defaults()
+            voices = self.voice_registry.list_voices()
+        return list(voices)
+
+    @staticmethod
+    def _default_speaker_role(index: int, speaker_count: int) -> str:
+        """Nombra un hablante generado cuando el brief no declara ``voice_cast``."""
+
+        if speaker_count == 1:
+            return "Narrador"
+        if index == 0:
+            return "Narrador"
+        if index == 1:
+            return "Invitado"
+        return f"Participante {index + 1}"
+
+    def _expand_voice_cast(self, brief: VideoBrief) -> list[SpeakerCastSpec]:
+        """Completa specs por defecto hasta alcanzar ``speaker_count``."""
+
+        specs = list(brief.voice_cast)
+        while len(specs) < brief.speaker_count:
+            index = len(specs)
+            specs.append(
+                SpeakerCastSpec(role=self._default_speaker_role(index, brief.speaker_count))
+            )
+        return specs
+
+    def _resolve_speaker_cast(
+        self,
+        brief: VideoBrief,
+        specs: list[SpeakerCastSpec],
+        voices: list[VoiceProfile],
+    ) -> tuple[list[dict[str, Any]], list[SpeakerCastSpec]]:
+        """Asigna una voz concreta a cada spec sin colisiones evitables."""
+
+        language_pool = [
+            voice
+            for voice in voices
+            if brief.language in {LanguageCode.ES.value, LanguageCode.EN.value}
+            and voice.language.value == brief.language
+        ]
+        pool = language_pool or list(voices)
+        by_id = {voice.id: voice for voice in voices}
+        used_voice_ids: set[str] = set()
+        resolved_cast: list[dict[str, Any]] = []
+        resolved_specs: list[SpeakerCastSpec] = []
+
+        for spec in specs:
+            chosen = self._pick_voice_for_spec(spec, pool, by_id, used_voice_ids)
+            if chosen is not None:
+                used_voice_ids.add(chosen.id)
+            resolved_specs.append(
+                spec.model_copy(
+                    update={"voice_id": chosen.id if chosen is not None else spec.voice_id}
+                )
+            )
+            resolved_cast.append(
+                {
+                    "role": spec.role,
+                    "speaker_label": spec.role,
+                    "voice_id": chosen.id if chosen is not None else None,
+                    "id": chosen.id if chosen is not None else None,
+                    "gender": chosen.gender.value if chosen is not None else spec.gender,
+                    "requested_gender": spec.gender,
+                    "accent": chosen.accent if chosen is not None else spec.accent,
+                    "requested_accent": spec.accent,
+                    "mode": chosen.mode.value if chosen is not None else spec.mode,
+                    "requested_mode": spec.mode,
+                    "engine": chosen.engine.value if chosen is not None else None,
+                    "name": chosen.name if chosen is not None else spec.role,
+                    "reference_audio_path": spec.reference_audio_path,
+                    "voice": _dump(chosen) if chosen is not None else None,
+                }
+            )
+        return resolved_cast, resolved_specs
+
+    def _pick_voice_for_spec(
+        self,
+        spec: SpeakerCastSpec,
+        pool: list[VoiceProfile],
+        by_id: dict[str, VoiceProfile],
+        used_voice_ids: set[str],
+    ) -> VoiceProfile | None:
+        """Elige la mejor voz para una spec: explícita, clonada o por ranking."""
+
+        if spec.voice_id:
+            explicit = by_id.get(spec.voice_id)
+            if explicit is None:
+                raise OrchestratorError(f"la voz explícita no está registrada: {spec.voice_id}")
+            if explicit.id not in used_voice_ids:
+                return explicit
+            # Voz explícita repetida: busca una alternativa distinta sin usar.
+            alternative = self._best_ranked_voice(spec, pool, used_voice_ids, unused_only=True)
+            return alternative or explicit
+
+        if spec.mode == "clone":
+            cloned = self._best_ranked_voice(
+                spec,
+                [voice for voice in pool if voice.mode is VoiceMode.CLONE],
+                used_voice_ids,
+                unused_only=True,
+            )
+            if cloned is not None:
+                return cloned
+            # Clonación pendiente: conserva la muestra declarada sin inventar voz.
+            return None
+
+        candidates = pool
+        if spec.mode == "preset":
+            presets = [voice for voice in pool if voice.mode is VoiceMode.PRESET]
+            if presets:
+                candidates = presets
+        return self._best_ranked_voice(spec, candidates, used_voice_ids, unused_only=False)
+
+    @staticmethod
+    def _voice_penalty(spec: SpeakerCastSpec, voice: VoiceProfile) -> int:
+        """Puntúa el desajuste de una voz con la spec (menor es mejor)."""
+
+        penalty = 0
+        if spec.gender in {"female", "male", "neutral"} and voice.gender.value != spec.gender:
+            penalty += 8
+        if spec.mode in {"preset", "clone"} and voice.mode.value != spec.mode:
+            penalty += 4
+        if spec.accent and voice.accent.casefold() != spec.accent.casefold():
+            penalty += 2
+        return penalty
+
+    def _best_ranked_voice(
+        self,
+        spec: SpeakerCastSpec,
+        candidates: list[VoiceProfile],
+        used_voice_ids: set[str],
+        *,
+        unused_only: bool,
+    ) -> VoiceProfile | None:
+        """Devuelve la voz sin usar con menor penalización, o ``None`` si no hay."""
+
+        ranked = [
+            (voice.id in used_voice_ids, self._voice_penalty(spec, voice), index, voice)
+            for index, voice in enumerate(candidates)
+        ]
+        if unused_only:
+            ranked = [entry for entry in ranked if not entry[0]]
+        if not ranked:
+            return None
+        ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+        return ranked[0][3]
 
     def create_project(
         self,

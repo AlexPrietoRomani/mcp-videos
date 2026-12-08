@@ -20,6 +20,21 @@ from pydantic import (
     model_validator,
 )
 
+# Contrato creativo SF8.2 (``brief.py`` no importa este módulo: sin ciclo).
+# ``BriefVoiceMode`` no sobrescribe ``VoiceMode`` (preset/clone) de abajo.
+from mcp_videos.core.brief import (
+    AspectRatio,
+    BriefVoiceMode,
+    ScriptTone,
+    SpeakerCastSpec,
+    SpeakerGender,
+    SpeakerMode,
+    VideoBrief,
+    VisualPalette,
+    VisualStyle,
+    VoiceCastMember,
+)
+
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SUPPORTED_FPS: tuple[int, ...] = (24, 30, 60)
 SupportedFps = Literal[24, 30, 60]
@@ -627,6 +642,8 @@ __all__ = [
     "SLUG_RE",
     "SUPPORTED_FPS",
     "AlignmentSource",
+    "AspectRatio",
+    "BriefVoiceMode",
     "DialogueLine",
     "DialogueTimeline",
     "DomainModel",
@@ -637,9 +654,17 @@ __all__ = [
     "RenderJob",
     "RenderStatus",
     "Scene",
+    "ScriptTone",
+    "SpeakerCastSpec",
+    "SpeakerGender",
+    "SpeakerMode",
     "SupportedFps",
     "TimelineCoverageError",
     "ValidationStatus",
+    "VideoBrief",
+    "VisualPalette",
+    "VisualStyle",
+    "VoiceCastMember",
     "VoiceEngine",
     "VoiceGender",
     "VoiceGenderValue",
