@@ -44,7 +44,8 @@ DIALOGUE: tuple[dict[str, Any], ...] = (
         "voice_id": VOICE_HOST,
         "speaker_label": "Host",
         "text_content": (
-            "¿Tu app promete que lloverá exactamente a las tres con treinta y un grados? "
+            "¿Tu app promete que lloverá exactamente a las quince treinta "
+            "con treinta y uno coma cuatro grados? "
             "¿Por qué la inteligencia artificial siempre falla esa predicción puntual?"
         ),
         "pause_after_ms": TURN_PAUSES_MS[0],
@@ -54,7 +55,8 @@ DIALOGUE: tuple[dict[str, Any], ...] = (
         "speaker_label": "Experto",
         "text_content": (
             "Porque prometer un número exacto es una mentira matemática. El futuro es un "
-            "cono de incertidumbre caótico que se ensancha conforme miras más adelante."
+            "cono de incertidumbre caótico que se ensancha conforme miras más adelante "
+            "y solo promete una banda honesta del noventa por ciento."
         ),
         "pause_after_ms": TURN_PAUSES_MS[1],
     },
@@ -62,8 +64,9 @@ DIALOGUE: tuple[dict[str, Any], ...] = (
         "voice_id": VOICE_HOST,
         "speaker_label": "Host",
         "text_content": (
-            "¡Totalmente! En Cajamarca los satélites miraron el verdor del café y fallaron "
-            "por casi seis quintales por hectárea."
+            "¡Totalmente! En Cajamarca los satélites miraron el verdor del café con un "
+            "índice de área foliar mayor que tres y fallaron por cinco punto ochenta "
+            "quintales por hectárea."
         ),
         "pause_after_ms": TURN_PAUSES_MS[2],
     },
@@ -73,7 +76,8 @@ DIALOGUE: tuple[dict[str, Any], ...] = (
         "text_content": (
             "Exacto, el satélite se saturó de verde y quedó ciego. Al mirar el reloj "
             "biológico de floración, el error cayó a apenas cero punto veintiséis "
-            "quintales. La física venció al algoritmo."
+            "quintales frente a cinco punto ochenta del satélite. "
+            "La física venció al algoritmo."
         ),
         "pause_after_ms": TURN_PAUSES_MS[3],
     },
@@ -105,6 +109,89 @@ VOICES: tuple[dict[str, Any], ...] = (
         },
     },
 )
+
+
+# SF7.3: captura optimizada y contrato de escenas desde una unica fuente.
+RENDER_IMAGE_FORMAT = "jpeg"
+RENDER_JPEG_QUALITY = 92
+RENDER_PARALLEL_WORKERS = 2
+
+SCENE_MANIFEST_CLAIMS: tuple[dict[str, str], ...] = (
+    {"reloj": "15:30", "temp": "31.4 °C"},
+    {"cobertura": "90%"},
+    {"error": "+5.80 qq/ha"},
+    {"satélite": "+5.80 qq/ha", "reloj": "0.26"},
+)
+SCENE_MANIFEST_STEPS: tuple[tuple[dict[str, Any], ...], ...] = (
+    (
+        {"until_word": "treinta", "show": {"reloj": "15:30"}},
+        {"until_word": "grados", "show": {"temp": "31.4 °C"}},
+    ),
+    (
+        {"until_word": "caótico", "show": {"cono": "CONO"}},
+        {"until_word": "ciento", "show": {"cobertura": "90%"}},
+    ),
+    (
+        {"until_word": "tres", "show": {"lai": "LAI > 3"}},
+        {"until_word": "hectárea", "show": {"error": "+5.80 qq/ha"}},
+    ),
+    (
+        {"until_word": "cayó", "show": {"reloj": "0.26"}},
+        {"until_word": "satélite", "show": {"satélite": "+5.80 qq/ha"}},
+    ),
+)
+
+
+def _ensure_root_on_path() -> None:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
+
+def build_scene_manifests(dialogue: Sequence[Mapping[str, Any]] = DIALOGUE) -> list[Any]:
+    """Construye los ``SceneManifest`` desde el mismo guion que se sintetiza.
+
+    Fuente unica de cifras: el ``say`` de cada manifiesto es el texto exacto
+    de su linea de dialogo, asi que audio y pantalla coinciden por
+    construccion (Turno 0: «quince treinta» = ``15:30`` y «treinta y uno
+    coma cuatro» = ``31.4 °C``).
+    """
+    _ensure_root_on_path()
+    from mcp_videos.scenes.manifest import SceneManifest
+
+    manifests: list[Any] = []
+    for index, line in enumerate(dialogue):
+        manifests.append(
+            SceneManifest(
+                say=[str(line["text_content"])],
+                claims=dict(SCENE_MANIFEST_CLAIMS[index]),
+                steps=list(SCENE_MANIFEST_STEPS[index]),
+            )
+        )
+    return manifests
+
+
+def validate_charla_contract(
+    boundaries: Sequence[tuple[int, int]],
+    manifests: Sequence[Any] | None = None,
+) -> None:
+    """Valida manifiestos (guion-pantalla) y pacing antes de renderizar."""
+    _ensure_root_on_path()
+    from mcp_videos.scenes.manifest import validate_manifest
+    from mcp_videos.scenes.pacing import validate_pacing
+
+    resolved = list(manifests) if manifests is not None else build_scene_manifests()
+    for index, manifest in enumerate(resolved):
+        errors = validate_manifest(manifest)
+        if errors:
+            raise MCPPipelineError(f"manifiesto {index} invalido: {errors}")
+    scenes = [
+        {"scene_index": index, "start_ms": start, "end_ms": end}
+        for index, (start, end) in enumerate(boundaries)
+    ]
+    report = validate_pacing(scenes, resolved)
+    if not report.valid:
+        messages = "; ".join(issue.message for issue in report.errors)
+        raise MCPPipelineError(f"pacing invalido: {messages}")
 
 
 class MCPPipelineError(RuntimeError):
@@ -416,7 +503,7 @@ HTML_TEMPLATE = """<!doctype html>
 <div class="shell">
   <div class="topline">
     <div class="brand">MCP VIDEOS / FORECASTING</div>
-    <div class="signal">ESCENA %%SCENE_NUMBER%% / 04</div>
+    <div class="signal">ESCENA %%SCENE_NUMBER%%</div>
   </div>
   <div>
     <div class="eyebrow">%%EYEBROW%%</div>
@@ -433,8 +520,8 @@ HTML_TEMPLATE = """<!doctype html>
     </div>
   </div>
   <div class="metrics">%%METRICS%%</div>
-  <div class="cues">
-    <div class="cues-head"><span>Transcripción sincronizada</span><span id="timecode">0.00 s</span></div>
+  <div class="cues" data-preview-only="caption">
+    <div class="cues-head"><span>Transcripción sincronizada</span><span id="timecode" data-preview-only="timecode">-- s</span></div>
     <div class="cues-wrap" id="cues-wrap">
       <div class="cues-inner" id="cues"></div>
     </div>
@@ -600,22 +687,28 @@ function renderScene(t, p, e, duration) {
 
 SCENE_3_SCRIPT = """
 function renderScene(t, p, e, duration) {
+  // Beats dinamicos (SF7.3): la escena larga se parte en dos fases lineales
+  // ligadas a la voz; nada queda congelado mientras se habla (sin easing
+  // que sature al 87% a mitad de escena).
+  const c01 = function (v) { return Math.max(0, Math.min(1, v)); };
+  const beat1 = c01(p / 0.45);
+  const beat2 = c01((p - 0.45) / 0.55);
   const satBar = document.getElementById("sat-bar");
-  if (satBar) satBar.setAttribute("width", String((520 * e).toFixed(2)));
+  if (satBar) satBar.setAttribute("width", String((520 * beat1).toFixed(2)));
   const phenoBar = document.getElementById("pheno-bar");
-  if (phenoBar) phenoBar.setAttribute("width", String(Math.max(7, 520 * (0.26 / 5.80) * e).toFixed(2)));
+  if (phenoBar) phenoBar.setAttribute("width", String(Math.max(7, 520 * (0.26 / 5.80) * beat2).toFixed(2)));
   const satValue = document.getElementById("sat-value");
-  if (satValue) satValue.textContent = (5.80 * e).toFixed(2);
+  if (satValue) satValue.textContent = (5.80 * beat1).toFixed(2);
   const phenoValue = document.getElementById("pheno-value");
-  if (phenoValue) phenoValue.textContent = (0.26 * e).toFixed(2);
+  if (phenoValue) phenoValue.textContent = (0.26 * beat2).toFixed(2);
   const verdict = document.getElementById("verdict-3");
-  if (verdict) verdict.setAttribute("opacity", String(Math.max(0, Math.min(1, (p - 0.54) * 3))));
+  if (verdict) verdict.setAttribute("opacity", String(c01((p - 0.54) * 3)));
   const regLine = document.getElementById("reg-line");
-  if (regLine) regLine.style.strokeDashoffset = String((620 * (1 - e)).toFixed(2));
+  if (regLine) regLine.style.strokeDashoffset = String((620 * (1 - beat2)).toFixed(2));
   const regPoints = document.querySelectorAll(".reg-point");
   regPoints.forEach(function (el, index) {
     const threshold = (index + 1) / Math.max(1, regPoints.length);
-    el.setAttribute("opacity", String(Math.max(0, Math.min(1, (e - threshold * 0.7) * 5))));
+    el.setAttribute("opacity", String(c01((beat2 - threshold * 0.7) * 5)));
   });
 }
 """
@@ -683,7 +776,7 @@ def _scene_1_body() -> str:
     </linearGradient>
   </defs>
   <text x="450" y="172" text-anchor="middle" class="svg-small">EL FUTURO ES UN CONO</text>
-  <text x="450" y="240" text-anchor="middle" class="svg-tiny">λ &gt; 0 · la incertidumbre se ensancha</text>
+  <text x="450" y="240" text-anchor="middle" class="svg-tiny">λ positivo · la incertidumbre se ensancha</text>
   <line x1="80" y1="880" x2="820" y2="880" stroke="rgba(148,163,184,.35)" stroke-width="2"/>
   <line x1="450" y1="300" x2="450" y2="900" stroke="rgba(148,163,184,.25)" stroke-width="2" stroke-dasharray="6 12"/>
   <polygon id="cone-outer" points="450,300 432,880 468,880" fill="url(#cone-fill)" stroke="#f5c842" stroke-width="4" stroke-dasharray="12 10"/>
@@ -736,14 +829,12 @@ def _scene_2_body() -> str:
         x = 150 + (value / 6) * 600
         x_ticks.append(
             f'    <line x1="{x:.1f}" y1="780" x2="{x:.1f}" y2="792" stroke="rgba(148,163,184,.4)" stroke-width="2"/>'
-            f'<text x="{x:.1f}" y="822" text-anchor="middle" class="svg-tiny">{value}</text>'
         )
     y_ticks: list[str] = []
     for value in (0.0, 0.3, 0.6, 0.9):
         y = 780 - value * 480
         y_ticks.append(
             f'    <line x1="138" y1="{y:.1f}" x2="150" y2="{y:.1f}" stroke="rgba(148,163,184,.4)" stroke-width="2"/>'
-            f'<text x="130" y="{y + 6:.1f}" text-anchor="end" class="svg-tiny">{value:.1f}</text>'
         )
     return f"""
 <svg viewBox="0 0 900 1080" role="img" aria-label="NDVI saturado y error del satélite">
@@ -780,7 +871,6 @@ def _scene_2_body() -> str:
   <g id="trap-label" opacity="0">
     <rect x="536" y="604" width="198" height="76" rx="18" fill="rgba(251,113,133,.14)" stroke="#fb7185" stroke-width="2"/>
     <text x="635" y="636" text-anchor="middle" class="svg-tiny" fill="#fb7185">VERDE ENGAÑOSO</text>
-    <text x="635" y="665" text-anchor="middle" font-size="25" font-weight="900" fill="#fb7185">r = 0.154</text>
   </g>
   <text x="150" y="852" class="svg-small">LAI</text>
   <text x="78" y="540" transform="rotate(-90 78 540)" text-anchor="middle" class="svg-small">NDVI</text>
@@ -804,7 +894,6 @@ def _scene_3_body() -> str:
         x = 250 + (value / 6) * 520
         x_ticks.append(
             f'    <line x1="{x:.1f}" y1="612" x2="{x:.1f}" y2="624" stroke="rgba(148,163,184,.4)" stroke-width="2"/>'
-            f'<text x="{x:.1f}" y="654" text-anchor="middle" class="svg-tiny">{value}</text>'
         )
     return f"""
 <svg viewBox="0 0 900 1080" role="img" aria-label="Comparación satélite frente a reloj fenológico">
@@ -812,11 +901,11 @@ def _scene_3_body() -> str:
   <text x="110" y="300" class="svg-tiny" fill="#fb7185">SATÉLITE NDVI</text>
   <rect x="250" y="312" width="520" height="66" rx="33" fill="rgba(148,163,184,.12)" stroke="rgba(148,163,184,.22)" stroke-width="2"/>
   <rect id="sat-bar" x="250" y="312" width="0" height="66" rx="33" fill="#fb7185"/>
-  <text id="sat-value" x="880" y="360" text-anchor="end" font-size="42" font-weight="900" fill="#fb7185">0.00</text>
+  <text id="sat-value" x="880" y="360" text-anchor="end" font-size="42" font-weight="900" fill="#fb7185">--</text>
   <text x="110" y="504" class="svg-tiny" fill="#34d399">RELOJ FENOLÓGICO</text>
   <rect x="250" y="516" width="520" height="66" rx="33" fill="rgba(148,163,184,.12)" stroke="rgba(148,163,184,.22)" stroke-width="2"/>
   <rect id="pheno-bar" x="250" y="516" width="0" height="66" rx="33" fill="#34d399"/>
-  <text id="pheno-value" x="880" y="564" text-anchor="end" font-size="42" font-weight="900" fill="#34d399">0.00</text>
+  <text id="pheno-value" x="880" y="564" text-anchor="end" font-size="42" font-weight="900" fill="#34d399">--</text>
   <line x1="250" y1="612" x2="770" y2="612" stroke="rgba(148,163,184,.42)" stroke-width="2"/>
 {x_ticks}
   <text id="verdict-3" x="450" y="716" text-anchor="middle" font-size="28" font-weight="900" fill="#34d399" letter-spacing="2" opacity="0">LA FÍSICA VENCIÓ AL ALGORITMO</text>
@@ -828,8 +917,6 @@ def _scene_3_body() -> str:
   <g id="reg-points">
 {_regression_points()}
   </g>
-  <text x="730" y="916" text-anchor="end" font-size="25" font-weight="900" fill="#34d399">r = 0.751</text>
-  <text x="730" y="946" text-anchor="end" class="svg-tiny">R² = 56.4%</text>
 </svg>
 """
 
@@ -840,25 +927,25 @@ SCENE_SCRIPTS = (SCENE_0_SCRIPT, SCENE_1_SCRIPT, SCENE_2_SCRIPT, SCENE_3_SCRIPT)
 SCENE_META = (
     {
         "title": '¿Lluvia exacta<br><span class="accent">a las 15:30?</span>',
-        "eyebrow": "Escena 01 · La promesa",
+        "eyebrow": "La promesa",
         "subtitle": "Un pronóstico puntual suena preciso. También es la forma más rápida de fallar.",
         "accent": "#67e8f9",
         "accent_glow": "rgba(103,232,249,.17)",
         "metrics": (
             ("31.4 °C", "Pronóstico puntual", "danger"),
-            ("±0.0", "Margen prometido", "accent"),
+            ("—", "Margen prometido", "accent"),
             ("CAOS", "Realidad", "gold"),
         ),
         "prompt": "Reloj, pronóstico 31.4 °C y tarjeta agrietándose.",
     },
     {
         "title": 'El futuro no es un punto:<br><span class="accent">es un cono.</span>',
-        "eyebrow": "Escena 02 · Incertidumbre",
+        "eyebrow": "Incertidumbre",
         "subtitle": "Lyapunov y Split Conformal: la banda se ensancha y la cobertura se vuelve honesta.",
         "accent": "#f5c842",
         "accent_glow": "rgba(245,200,66,.18)",
         "metrics": (
-            ("λ > 0", "Expansión caótica", "gold"),
+            ("λ↑", "Expansión caótica", "gold"),
             ("90%", "Cobertura conformal", "accent"),
             ("±q̂₉₀", "Banda empírica", "good"),
         ),
@@ -866,12 +953,12 @@ SCENE_META = (
     },
     {
         "title": 'El satélite vio verde.<br><span class="accent">Y se quedó ciego.</span>',
-        "eyebrow": "Escena 03 · Cajamarca",
+        "eyebrow": "Cajamarca",
         "subtitle": "El NDVI se saturó con LAI mayor que 3: la señal dejó de distinguir el café sano.",
         "accent": "#fb7185",
         "accent_glow": "rgba(251,113,133,.2)",
         "metrics": (
-            ("r = 0.154", "Correlación NDVI", "danger"),
+            ("BAJA", "Correlación NDVI", "danger"),
             ("+5.80", "Error qq/ha", "danger"),
             ("LAI > 3", "Zona saturada", "gold"),
         ),
@@ -879,14 +966,14 @@ SCENE_META = (
     },
     {
         "title": 'La física venció<br><span class="accent">al algoritmo.</span>',
-        "eyebrow": "Escena 04 · Reloj fenológico",
+        "eyebrow": "Reloj fenológico",
         "subtitle": "El satélite falló por 5.80 qq/ha; el reloj biológico de floración cayó a 0.26 qq/ha.",
         "accent": "#34d399",
         "accent_glow": "rgba(52,211,153,.18)",
         "metrics": (
             ("+5.80", "Satélite qq/ha", "danger"),
             ("0.26", "Reloj qq/ha", "good"),
-            ("r = 0.751", "R² 56.4%", "accent"),
+            ("AJUSTE", "Fenología", "accent"),
         ),
         "prompt": "Comparativa +5.80 vs 0.26 qq/ha y ajuste r=0.751.",
     },
@@ -906,11 +993,12 @@ def build_scene_html(
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
     )
+    scene_labels = ("PRIMERA", "SEGUNDA", "TERCERA", "CUARTA")
     replacements = {
-        "%%PAGE_TITLE%%": html.escape(f"{PROJECT_TITLE} · Escena {scene_index + 1}"),
+        "%%PAGE_TITLE%%": html.escape(PROJECT_TITLE),
         "%%ACCENT%%": str(meta["accent"]),
         "%%ACCENT_GLOW%%": str(meta["accent_glow"]),
-        "%%SCENE_NUMBER%%": f"{scene_index + 1:02d}",
+        "%%SCENE_NUMBER%%": scene_labels[scene_index] if scene_index < len(scene_labels) else "",
         "%%EYEBROW%%": html.escape(str(meta["eyebrow"])),
         "%%TITLE%%": str(meta["title"]),
         "%%SUBTITLE%%": html.escape(str(meta["subtitle"])),
@@ -1156,6 +1244,8 @@ def main() -> int:
     )
 
     boundaries = _scene_boundaries(lines, total_duration_ms)
+    manifests = build_scene_manifests()
+    validate_charla_contract(boundaries, manifests)
     for scene_index, ((start_ms, end_ms), meta) in enumerate(
         zip(boundaries, SCENE_META, strict=True)
     ):
@@ -1181,6 +1271,7 @@ def main() -> int:
                 "end_ms": end_ms,
                 "html_content": document,
                 "prompt": meta["prompt"],
+                "manifest": manifests[scene_index].model_dump(exclude_none=True),
             },
         )
         status = payload.get("validation_status")
@@ -1193,7 +1284,14 @@ def main() -> int:
     print("Renderizando 30 FPS...")
     render = client.call(
         "render_project_video",
-        {"project_id": PROJECT_ID, "burn_subtitles": True, "fps": 30},
+        {
+            "project_id": PROJECT_ID,
+            "burn_subtitles": True,
+            "fps": 30,
+            "image_format": RENDER_IMAGE_FORMAT,
+            "jpeg_quality": RENDER_JPEG_QUALITY,
+            "parallel_workers": RENDER_PARALLEL_WORKERS,
+        },
     )
     if render.get("status") != "completed":
         raise MCPPipelineError(f"el render no terminó: {render}")

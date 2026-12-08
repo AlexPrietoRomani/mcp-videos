@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 InferenceDevice = Literal["cpu", "cuda", "auto"]
 ResolvedDevice = Literal["cpu", "cuda"]
 VideoFps = Literal[24, 30, 60]
+RenderImageFormat = Literal["png", "jpeg"]
 
 
 class AppSettings(BaseSettings):
@@ -43,6 +44,13 @@ class AppSettings(BaseSettings):
     preview_port: int = Field(default=8080, ge=1, le=65535)
     default_video_fps: VideoFps = 60
     ffmpeg_crf: int = Field(default=18, ge=0, le=51)
+
+    # Captura Chromium (SF7.3): PNG por defecto (compatible, texto fino
+    # sin perdida); JPEG q92 + workers paralelos se activan a proposito.
+    render_image_format: RenderImageFormat = "png"
+    render_jpeg_quality: int = Field(default=92, ge=1, le=100)
+    render_parallel_workers: int = Field(default=1, ge=1, le=4)
+    render_progress_interval_s: float = Field(default=1.0, ge=0.0)
 
     hyperframes_dir: Path | None = Field(
         default=None,

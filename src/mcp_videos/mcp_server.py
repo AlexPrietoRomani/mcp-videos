@@ -128,10 +128,14 @@ def save_and_validate_scene(
     html_content: str | None = None,
     prompt: str = "",
     provider: str | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save or generate one HTML scene and validate it in headless Chromium."""
 
     try:
+        kwargs: dict[str, Any] = {}
+        if manifest is not None:
+            kwargs["manifest"] = manifest
         return get_orchestrator().save_and_validate_scene(
             project_id,
             scene_index,
@@ -141,6 +145,7 @@ def save_and_validate_scene(
             html_content=html_content,
             prompt=prompt,
             provider=provider,
+            **kwargs,
         )
     except Exception as error:
         return _error_payload(error)
@@ -151,11 +156,16 @@ def render_project_video(
     project_id: str,
     burn_subtitles: bool = True,
     fps: int | None = None,
+    image_format: str | None = None,
+    jpeg_quality: int | None = None,
+    parallel_workers: int | None = None,
     backend: str = "auto",
 ) -> dict[str, Any]:
     """Render validated scenes frame-by-frame at the project FPS into final.mp4.
 
     ``fps`` optionally overrides and persists the project frame rate before render.
+    ``image_format``/``jpeg_quality``/``parallel_workers`` (SF7.3) ajustan la
+    captura Chromium sin cambiar el defecto PNG mono-worker.
     ``backend`` chooses between 'auto', 'hyperframes' or 'playwright'.
     """
 
@@ -167,6 +177,12 @@ def render_project_video(
         }
         if fps is not None:
             kwargs["fps"] = fps
+        if image_format is not None:
+            kwargs["image_format"] = image_format
+        if jpeg_quality is not None:
+            kwargs["jpeg_quality"] = jpeg_quality
+        if parallel_workers is not None:
+            kwargs["parallel_workers"] = parallel_workers
         return orchestrator.render_project(project_id, **kwargs)
     except Exception as error:
         return _error_payload(error)

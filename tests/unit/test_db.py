@@ -75,6 +75,8 @@ EXPECTED_COLUMNS = {
         "start_ms",
         "end_ms",
         "audio_path",
+        "engine_actual",
+        "fallback_reason",
     ],
     "word_timestamps": [
         "id",
@@ -84,6 +86,7 @@ EXPECTED_COLUMNS = {
         "start_ms",
         "end_ms",
         "confidence",
+        "source",
     ],
     "scenes": [
         "id",
@@ -98,6 +101,7 @@ EXPECTED_COLUMNS = {
         "validation_errors_json",
         "rendered_clip_path",
         "updated_at",
+        "html_sha256",
     ],
     "render_jobs": [
         "id",
@@ -325,6 +329,7 @@ class TestMigrations:
         assert versions == [
             "0001_initial_schema.sql",
             "0002_add_edge_tts_engine.sql",
+            "0003_provenance_and_scene_hash.sql",
         ]
 
     def test_fresh_manager_records_version(self, tmp_path: Path) -> None:
@@ -332,6 +337,7 @@ class TestMigrations:
         assert manager.initialize() == [
             "0001_initial_schema.sql",
             "0002_add_edge_tts_engine.sql",
+            "0003_provenance_and_scene_hash.sql",
         ]
         assert manager.apply_migrations() == []
 

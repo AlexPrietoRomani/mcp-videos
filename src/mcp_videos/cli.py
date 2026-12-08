@@ -136,7 +136,11 @@ def _find_playwright_chromium(cache_dir: Path | None = None) -> str | None:
         for pattern in PLAYWRIGHT_CHROMIUM_PATTERNS:
             for candidate in sorted(cache_dir.glob(pattern), reverse=True):
                 if candidate.is_file():
-                    if platform.system() != "Windows" and not os.access(candidate, os.X_OK):
+                    if (
+                        platform.system() != "Windows"
+                        and candidate.suffix.lower() != ".exe"
+                        and not os.access(candidate, os.X_OK)
+                    ):
                         continue
                     return str(candidate)
         return None
@@ -163,7 +167,11 @@ def _find_playwright_chromium(cache_dir: Path | None = None) -> str | None:
                 matches = sorted(root.glob(pat), reverse=True)
                 for candidate in matches:
                     if candidate.is_file():
-                        if platform.system() != "Windows" and not os.access(candidate, os.X_OK):
+                        if (
+                            platform.system() != "Windows"
+                            and candidate.suffix.lower() != ".exe"
+                            and not os.access(candidate, os.X_OK)
+                        ):
                             continue
                         return str(candidate)
     return None

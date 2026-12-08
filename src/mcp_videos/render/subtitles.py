@@ -34,6 +34,22 @@ def _validate_positive_int(value: int, name: str) -> int:
     return value
 
 
+def compute_margin_v(height: int, safe_band_bottom_px: int | None = None) -> int:
+    """Calcula ``MarginV`` ASS desde la banda segura reservada de la escena.
+
+    Si la escena declara una banda segura inferior (``safe_band_bottom_px``,
+    p. ej. la tarjeta de subtitulos HTML de la plantilla), el ASS se quema
+    dentro de esa banda para no solapar el diagrama. Sin banda declarada se
+    usa el 12 % de la altura (antes un 18 % fijo e invasivo).
+    """
+
+    height = _validate_positive_int(height, "height")
+    if safe_band_bottom_px is not None:
+        band = _validate_positive_int(safe_band_bottom_px, "safe_band_bottom_px")
+        return max(40, min(band, height))
+    return max(40, round(height * 0.12))
+
+
 def _format_centiseconds(total_cs: int) -> str:
     cs = total_cs % 100
     total_seconds = total_cs // 100
@@ -156,6 +172,7 @@ def build_ass_document(
     max_words_per_block: int = DEFAULT_MAX_WORDS_PER_BLOCK,
     font_name: str = DEFAULT_FONT_NAME,
     highlight_color: str = ASS_HIGHLIGHT_COLOR,
+    safe_band_bottom_px: int | None = None,
 ) -> str:
     """Render a complete 9:16-friendly ASS document with per-word highlighting."""
 
@@ -171,7 +188,7 @@ def build_ass_document(
     outline = max(2, round(font_size * 0.07))
     shadow = max(1, round(outline / 2))
     margin_lr = max(24, round(width * 0.05))
-    margin_v = max(48, round(height * 0.18))
+    margin_v = compute_margin_v(height, safe_band_bottom_px)
 
     header = [
         "[Script Info]",
@@ -241,6 +258,7 @@ def generate_ass_subtitles(
     max_words_per_block: int = DEFAULT_MAX_WORDS_PER_BLOCK,
     font_name: str = DEFAULT_FONT_NAME,
     highlight_color: str = ASS_HIGHLIGHT_COLOR,
+    safe_band_bottom_px: int | None = None,
 ) -> Path:
     """Write a dynamic ASS subtitle file and return its absolute destination path."""
 
@@ -252,6 +270,7 @@ def generate_ass_subtitles(
         max_words_per_block=max_words_per_block,
         font_name=font_name,
         highlight_color=highlight_color,
+        safe_band_bottom_px=safe_band_bottom_px,
     )
     _atomic_write(target, document)
     return target
@@ -264,6 +283,7 @@ __all__ = [
     "DEFAULT_MAX_WORDS_PER_BLOCK",
     "AssEvent",
     "build_ass_document",
+    "compute_margin_v",
     "format_ass_time",
     "generate_ass_subtitles",
     "group_words_into_blocks",

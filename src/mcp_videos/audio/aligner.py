@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+import tempfile
 import unicodedata
+import wave
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,8 +16,9 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from mcp_videos.audio.ffmpeg_utils import get_wav_duration_ms, trim_silence
 from mcp_videos.config import AppSettings
-from mcp_videos.core.models import DialogueLine, VoiceProfile, WordTimestamp
+from mcp_videos.core.models import DialogueLine, VoiceProfile, WordSource, WordTimestamp
 from mcp_videos.core.workspace import PathTraversalError, WorkspaceError, WorkspaceManager
 from mcp_videos.db.connection import DatabaseManager
 from mcp_videos.db.repositories import (
@@ -22,6 +26,8 @@ from mcp_videos.db.repositories import (
     ProjectRepository,
     VoiceRepository,
 )
+
+logger = logging.getLogger(__name__)
 
 WORD_PATTERN = re.compile(r"[^\W_]+(?:['\-][^\W_]+)*", flags=re.UNICODE)
 VOWEL_PATTERN = re.compile(r"[aeiouáéíóúü]+", flags=re.IGNORECASE)
@@ -41,6 +47,63 @@ class TranscribedWord:
     start_ms: int
     end_ms: int
     confidence: float = 1.0
+    source: str = "whisper"
+
+
+REAL_SOURCES = frozenset({"provider", "tts_boundary", "whisper"})
+
+
+def _source_value(source: object) -> str:
+    value = source.value if hasattr(source, "value") else str(source)
+    return value if value in REAL_SOURCES or value == "interpolated" else "interpolated"
+
+
+def real_word_ratio(words: Sequence[WordTimestamp]) -> float:
+    """Fraction of words with a real (non-interpolated) source."""
+
+    if not words:
+        return 0.0
+    real = sum(1 for word in words if _source_value(word.source) in REAL_SOURCES)
+    return real / len(words)
+
+
+# Aliases
+compute_real_word_ratio = real_word_ratio
+alignment_real_word_ratio = real_word_ratio
+
+
+def _leading_silence_ms(path: Path) -> int:
+    """Estimate leading silence (ms) of a PCM WAV by thresholding samples."""
+
+    try:
+        with wave.open(str(path), "rb") as handle:
+            channels = handle.getnchannels()
+            sample_width = handle.getsampwidth()
+            sample_rate = handle.getframerate()
+            frames = handle.getnframes()
+            raw = handle.readframes(frames)
+    except (wave.Error, EOFError, OSError):
+        return 0
+    if sample_rate <= 0 or frames <= 0:
+        return 0
+    # Decode mono 16-bit (the pipeline canonical format); fall back to 0 otherwise.
+    if sample_width != 2 or channels < 1:
+        return 0
+    import struct
+
+    total_samples = len(raw) // 2
+    if total_samples == 0:
+        return 0
+    values = struct.unpack(f"<{total_samples}h", raw[: total_samples * 2])
+    threshold = 300  # ~ -50 dBFS for 16-bit (32768 * 10^(-50/20) ~= 104, headroom)
+    # Only scan first 2 seconds to bound cost
+    scan_limit = min(total_samples // max(1, channels), sample_rate * 2)
+    for index in range(scan_limit):
+        base = index * channels
+        sample = values[base] if base < len(values) else 0
+        if abs(sample) > threshold:
+            return round(index * 1000.0 / sample_rate)
+    return 0
 
 
 Transcriber = Callable[[Path, str | None], Sequence[TranscribedWord] | None]
@@ -159,6 +222,7 @@ def interpolate_words(
                 start_ms=cursor,
                 end_ms=word_end,
                 confidence=INTERPOLATED_CONFIDENCE,
+                source=WordSource.INTERPOLATED,
             )
         )
         cursor = word_end
@@ -189,13 +253,18 @@ def _candidate_intervals(
     tokens: Sequence[str],
     transcribed: Sequence[TranscribedWord],
     line: DialogueLine,
-) -> list[tuple[int, int, float] | None]:
-    candidates: list[tuple[int, int, float] | None] = [None] * len(tokens)
+) -> list[tuple[int, int, float, str] | None]:
+    candidates: list[tuple[int, int, float, str] | None] = [None] * len(tokens)
     for index, word in _match_anchors(tokens, transcribed).items():
         absolute_start = line.start_ms + word.start_ms
         absolute_end = line.start_ms + word.end_ms
         start_ms, end_ms = _clamp_interval(absolute_start, absolute_end, line)
-        candidates[index] = (start_ms, end_ms, min(1.0, max(0.0, word.confidence)))
+        candidates[index] = (
+            start_ms,
+            end_ms,
+            min(1.0, max(0.0, word.confidence)),
+            _source_value(getattr(word, "source", "whisper")),
+        )
 
     index = 0
     while index < len(candidates):
@@ -218,14 +287,19 @@ def _candidate_intervals(
         durations = _allocate_durations(weights, high - low)
         cursor = low
         for offset, duration in enumerate(durations):
-            candidates[index + offset] = (cursor, cursor + duration, INTERPOLATED_CONFIDENCE)
+            candidates[index + offset] = (
+                cursor,
+                cursor + duration,
+                INTERPOLATED_CONFIDENCE,
+                "interpolated",
+            )
             cursor += duration
         index = run_end
     return candidates
 
 
 def _repair_intervals(
-    candidates: Sequence[tuple[int, int, float] | None],
+    candidates: Sequence[tuple[int, int, float, str] | tuple[int, int, float] | None],
     tokens: Sequence[str],
     line: DialogueLine,
 ) -> list[WordTimestamp]:
@@ -235,6 +309,7 @@ def _repair_intervals(
     for index, (token, candidate) in enumerate(zip(tokens, candidates, strict=True)):
         remaining = count - 1 - index
         max_end = line.end_ms - remaining
+        source_value = "interpolated"
         if candidate is None:
             start_ms = cursor
             end_ms = start_ms + 1
@@ -243,6 +318,8 @@ def _repair_intervals(
             start_ms = max(cursor, min(candidate[0], max_end - 1))
             end_ms = max(start_ms + 1, min(candidate[1], max_end))
             confidence = candidate[2]
+            if len(candidate) > 3:
+                source_value = _source_value(candidate[3])
         timestamps.append(
             WordTimestamp(
                 word_index=index,
@@ -250,6 +327,7 @@ def _repair_intervals(
                 start_ms=start_ms,
                 end_ms=end_ms,
                 confidence=confidence,
+                source=WordSource(source_value),
             )
         )
         cursor = end_ms
@@ -287,7 +365,36 @@ class WordAligner:
         allow_model_download: bool = False,
         transcriber: Transcriber | None = None,
         model_factory: ModelFactory | None = None,
+        trim_silence: bool = True,
+        strict_alignment: bool = False,
+        min_real_word_ratio: float = 0.90,
+        real_word_ratio_threshold: float | None = None,
+        whisper_model_size: str | None = None,
+        whisper_compute_type: str | None = None,
+        whisper_device: str | None = None,
+        real_word_ratio: float | None = None,
+        **kwargs: Any,
     ) -> None:
+        # Accepted aliases (kept for caller compatibility)
+        if "trim_silence_enabled" in kwargs:
+            trim_silence = bool(kwargs.pop("trim_silence_enabled"))
+        if "trim_leading_trailing_silence" in kwargs:
+            trim_silence = bool(kwargs.pop("trim_leading_trailing_silence"))
+        if "allow_download" in kwargs:
+            allow_model_download = bool(kwargs.pop("allow_download"))
+        for alias in (
+            "min_real_ratio",
+            "quality_threshold",
+            "min_quality",
+            "threshold",
+            "alignment_threshold",
+        ):
+            if alias in kwargs:
+                real_word_ratio = float(kwargs.pop(alias))
+        if kwargs:
+            raise TypeError(f"argumentos no soportados para WordAligner: {sorted(kwargs)}")
+        if real_word_ratio is not None:
+            real_word_ratio_threshold = float(real_word_ratio)
         self.db = db
         self.workspace = workspace
         self.settings = settings or AppSettings()
@@ -295,6 +402,22 @@ class WordAligner:
         self.allow_model_download = allow_model_download
         self.transcriber = transcriber
         self.model_factory = model_factory
+        self.trim_silence_enabled = trim_silence
+        # ``trim_silence`` attribute name kept intuitive for callers
+        self.trim_silence = trim_silence
+        self.strict_alignment = strict_alignment
+        threshold = (
+            real_word_ratio_threshold
+            if real_word_ratio_threshold is not None
+            else min_real_word_ratio
+        )
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError("min_real_word_ratio debe estar entre 0 y 1")
+        self.min_real_word_ratio = threshold
+        self.real_word_ratio_threshold = threshold
+        self.whisper_model_size = whisper_model_size or self.settings.whisper_model_size
+        self.whisper_compute_type = whisper_compute_type or self.settings.whisper_compute_type
+        self.whisper_device = whisper_device or self.settings.resolved_device
         self.dialogues = DialogueRepository(db)
         self.projects = ProjectRepository(db)
         self.voices = VoiceRepository(db)
@@ -321,6 +444,10 @@ class WordAligner:
             aligned = self.align_line(line, persist=True)
             words_by_line[line.id] = tuple(aligned)
 
+        if self.strict_alignment:
+            flat = [word for words in words_by_line.values() for word in words]
+            self._enforce_quality_gate(flat)
+
         project = self.projects.get(project_id)
         total_duration_ms = (
             project.total_duration_ms
@@ -346,17 +473,52 @@ class WordAligner:
         """Align one line and optionally replace its persisted word timestamps."""
 
         tokens = tokenize_words(line.text_content)
+        if transcribed is None and persist and line.id is not None:
+            # Preserve provider timings persisted during synthesis (ElevenLabs)
+            try:
+                existing = self.dialogues.list_word_timestamps(line.id)
+            except Exception:
+                existing = []
+            if (
+                existing
+                and len(existing) == len(tokens)
+                and real_word_ratio(existing) >= self.min_real_word_ratio
+                and [_normalize_word(w.word) for w in existing]
+                == [_normalize_word(t) for t in tokens]
+            ):
+                validate_alignment(existing, line)
+                return list(existing)
         if transcribed is None:
             audio_path = self._line_audio_path(line)
             if audio_path is not None:
                 transcribed = self._transcribe_line(audio_path, line)
         words = self._build_words(line, tokens, transcribed)
         validate_alignment(words, line)
+        if self.strict_alignment:
+            self._enforce_quality_gate(words)
         if persist:
             if line.id is None:
                 raise AlignmentError(f"la línea {line.line_index} no tiene id persistido")
             return self.dialogues.replace_word_timestamps(line.id, words)
         return words
+
+    def _enforce_quality_gate(self, words: Sequence[WordTimestamp]) -> float:
+        ratio = real_word_ratio(words)
+        if ratio < self.min_real_word_ratio:
+            real_count = sum(1 for w in words if _source_value(w.source) in REAL_SOURCES)
+            raise AlignmentError(
+                "alignment quality gate failed: "
+                f"real_word_ratio={ratio:.2f} < {self.min_real_word_ratio:.2f} "
+                f"({real_count}/{len(words)} real)"
+            )
+        return ratio
+
+    # Public alias
+    enforce_quality_gate = _enforce_quality_gate
+
+    @staticmethod
+    def real_word_ratio(words: Sequence[WordTimestamp]) -> float:  # type: ignore[no-redef]
+        return real_word_ratio(words)
 
     def _build_words(
         self,
@@ -399,23 +561,73 @@ class WordAligner:
                 if self.model_factory is not None
                 else self._build_whisper_model()
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "faster-whisper no disponible (model=%s compute=%s device=%s "
+                "allow_model_download=%s): %s",
+                self.whisper_model_size,
+                self.whisper_compute_type,
+                self.whisper_device,
+                self.allow_model_download,
+                exc,
+                exc_info=True,
+            )
             model = None
         if model is None:
+            logger.warning(
+                "faster-whisper no disponible; alineacion interpolada (model=%s)",
+                self.whisper_model_size,
+            )
             self._whisper_unavailable = True
             return None
         self._whisper_model = model
         return model
 
+    def preload_whisper_model(self) -> Any | None:
+        """Explicitly warm/load the Whisper model (controlled download)."""
+
+        return self._load_whisper_model()
+
+    warm_up = preload_whisper_model
+    warmup = preload_whisper_model
+
     def _build_whisper_model(self) -> Any | None:
         from faster_whisper import WhisperModel
 
         return WhisperModel(
-            self.settings.whisper_model_size,
-            device=self.settings.resolved_device,
-            compute_type=self.settings.whisper_compute_type,
+            self.whisper_model_size,
+            device=self.whisper_device,
+            compute_type=self.whisper_compute_type,
             local_files_only=not self.allow_model_download,
         )
+
+    def _trimmed_audio_for_transcription(
+        self, audio_path: Path
+    ) -> tuple[Path, int, tempfile.TemporaryDirectory | None]:
+        """Trim leading/trailing silence via ffmpeg_utils; return (path, leading_ms, tmp)."""
+
+        if not self.trim_silence_enabled:
+            return audio_path, 0, None
+        leading_ms = _leading_silence_ms(audio_path)
+        try:
+            temporary = tempfile.TemporaryDirectory(
+                prefix="mcp-videos-trim-", dir=str(audio_path.parent)
+            )
+            trimmed = Path(temporary.name) / "trimmed.wav"
+            trim_silence(audio_path, trimmed)
+            # Only use the trimmed file when it is a valid, non-empty WAV
+            if trimmed.is_file() and get_wav_duration_ms(trimmed) > 0:
+                return trimmed, leading_ms, temporary
+            temporary.cleanup()
+            return audio_path, 0, None
+        except Exception as exc:
+            logger.warning(
+                "no se pudo recortar el silencio de %s (%s); se usara el audio original",
+                audio_path,
+                exc,
+                exc_info=True,
+            )
+            return audio_path, 0, None
 
     def _transcribe_line(
         self,
@@ -423,37 +635,70 @@ class WordAligner:
         line: DialogueLine,
     ) -> Sequence[TranscribedWord] | None:
         if not audio_path.is_file():
+            logger.warning("audio de linea no encontrado para alinear: %s", audio_path)
             return None
         language = self._voice_language(line.voice_id)
-        if self.transcriber is not None:
-            try:
-                return self.transcriber(audio_path, language)
-            except Exception:
-                return None
-        model = self._load_whisper_model()
-        if model is None:
-            return None
+        trimmed_path, leading_ms, temporary = self._trimmed_audio_for_transcription(audio_path)
         try:
-            segments, _ = model.transcribe(
-                str(audio_path),
-                language=language,
-                word_timestamps=True,
-                vad_filter=False,
-            )
-            words: list[TranscribedWord] = []
-            for segment in segments:
-                for word in getattr(segment, "words", None) or ():
-                    words.append(
-                        TranscribedWord(
-                            word=str(word.word).strip(),
-                            start_ms=round(float(word.start) * 1000),
-                            end_ms=round(float(word.end) * 1000),
-                            confidence=min(1.0, max(0.0, float(word.probability))),
-                        )
+            if self.transcriber is not None:
+                try:
+                    transcribed = self.transcriber(trimmed_path, language)
+                except Exception as exc:
+                    logger.warning(
+                        "transcriber personalizado fallo para la linea %s: %s",
+                        line.line_index,
+                        exc,
+                        exc_info=True,
                     )
-        except Exception:
-            return None
-        return words or None
+                    return None
+                if transcribed is None:
+                    return None
+                if leading_ms:
+                    return [
+                        TranscribedWord(
+                            word=w.word,
+                            start_ms=w.start_ms + leading_ms,
+                            end_ms=w.end_ms + leading_ms,
+                            confidence=w.confidence,
+                            source=_source_value(getattr(w, "source", "whisper")),
+                        )
+                        for w in transcribed
+                    ]
+                return transcribed
+            model = self._load_whisper_model()
+            if model is None:
+                return None
+            try:
+                segments, _ = model.transcribe(
+                    str(trimmed_path),
+                    language=language,
+                    word_timestamps=True,
+                    vad_filter=False,
+                )
+                words: list[TranscribedWord] = []
+                for segment in segments:
+                    for word in getattr(segment, "words", None) or ():
+                        words.append(
+                            TranscribedWord(
+                                word=str(word.word).strip(),
+                                start_ms=round(float(word.start) * 1000) + leading_ms,
+                                end_ms=round(float(word.end) * 1000) + leading_ms,
+                                confidence=min(1.0, max(0.0, float(word.probability))),
+                                source="whisper",
+                            )
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "faster-whisper fallo al transcribir la linea %s: %s",
+                    line.line_index,
+                    exc,
+                    exc_info=True,
+                )
+                return None
+            return words or None
+        finally:
+            if temporary is not None:
+                temporary.cleanup()
 
     def _write_cues(
         self,
@@ -473,6 +718,9 @@ class WordAligner:
                     "start_ms": word.start_ms,
                     "end_ms": word.end_ms,
                     "confidence": word.confidence,
+                    "source": word.source.value
+                    if hasattr(word.source, "value")
+                    else str(word.source),
                 }
                 for word in line_words
             ]
@@ -501,6 +749,9 @@ class WordAligner:
             "project_id": project_id,
             "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "total_duration_ms": total_duration_ms,
+            "real_word_ratio": real_word_ratio(
+                [word for words in words_by_line.values() for word in words]
+            ),
             "lines": line_payloads,
             "words": flat_words,
             "cues": flat_words,
@@ -525,13 +776,17 @@ def align_project(
 __all__ = [
     "CUES_FILENAME",
     "INTERPOLATED_CONFIDENCE",
+    "REAL_SOURCES",
     "AlignmentError",
     "AlignmentResult",
     "TranscribedWord",
     "Transcriber",
     "WordAligner",
     "align_project",
+    "alignment_real_word_ratio",
+    "compute_real_word_ratio",
     "interpolate_words",
+    "real_word_ratio",
     "tokenize_words",
     "validate_alignment",
 ]

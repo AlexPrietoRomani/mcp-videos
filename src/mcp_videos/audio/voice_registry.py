@@ -94,7 +94,18 @@ def _coerce_config(value: Mapping[str, Any] | None) -> dict[str, Any]:
         return {}
     if not isinstance(value, Mapping):
         raise VoiceRegistryError("config debe ser un mapeo de parámetros del motor")
-    return dict(value)
+    config = dict(value)
+    _validate_no_secrets(config)
+    return config
+
+
+def _validate_no_secrets(config: object) -> None:
+    from mcp_videos.core.models import validate_voice_config_no_secrets
+
+    try:
+        validate_voice_config_no_secrets(config)
+    except ValueError as exc:
+        raise VoiceRegistryError(str(exc)) from exc
 
 
 class VoiceRegistryService:
@@ -111,6 +122,7 @@ class VoiceRegistryService:
     ) -> VoiceProfile:
         """Persist ``voice`` after validating its mode and canonicalizing clone samples."""
 
+        _validate_no_secrets(voice.config)
         engine = _coerce_engine(voice.engine)
         mode = VoiceMode(voice.mode)
         if mode is VoiceMode.PRESET:

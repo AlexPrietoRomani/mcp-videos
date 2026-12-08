@@ -208,6 +208,62 @@ def canonicalize_voice_sample(
     return duration_ms
 
 
+def trim_silence(
+    src_path: Path | str,
+    dst_path: Path | str,
+    *,
+    silence_threshold_db: float = SILENCE_THRESHOLD_DB,
+    sample_rate: int = SAMPLE_RATE_HZ,
+    channels: int = CHANNELS,
+) -> Path:
+    """Trim leading/trailing silence and convert to canonical PCM16 WAV.
+
+    Used before alignment so trailing silence (e.g. ~1 s of Edge-TTS) does not
+    stretch word intervals. Returns the destination path.
+    """
+
+    source = _as_path(src_path, "audio de entrada")
+    if silence_threshold_db >= 0:
+        raise ValueError("silence_threshold_db debe ser negativo")
+    if sample_rate <= 0:
+        raise ValueError("sample_rate debe ser mayor que 0")
+    if channels <= 0:
+        raise ValueError("channels debe ser mayor que 0")
+    target = Path(dst_path).expanduser()
+    audio_filter = ",".join(
+        [
+            "aresample=async=1:first_pts=0",
+            _silence_trim_filter(silence_threshold_db),
+        ]
+    )
+    with _atomic_wav_target(target) as temporary:
+        _run_ffmpeg(
+            [
+                "-i",
+                str(source),
+                "-vn",
+                "-af",
+                audio_filter,
+                "-ac",
+                str(channels),
+                "-ar",
+                str(sample_rate),
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(temporary),
+            ]
+        )
+    return target
+
+
+# Aliases for callers/tests that use alternative naming
+trim_leading_trailing_silence = trim_silence
+remove_silence = trim_silence
+trim_audio_silence = trim_silence
+
+
 def normalize_audio_lufs(
     src_path: Path | str,
     dst_path: Path | str,
@@ -389,4 +445,8 @@ __all__ = [
     "convert_to_pcm_wav",
     "get_wav_duration_ms",
     "normalize_audio_lufs",
+    "remove_silence",
+    "trim_audio_silence",
+    "trim_leading_trailing_silence",
+    "trim_silence",
 ]

@@ -117,6 +117,12 @@ class WorkspaceManager:
         self.project_dir(project_id)
         return self.scenes_dir(project_id) / f"scene_{index:02d}.html"
 
+    def scene_manifest_path(self, project_id: str, scene_index: int) -> Path:
+        """Devuelve el sidecar declarativo ``scene_XX.manifest.json`` de una escena."""
+        index = self._validate_index(scene_index, "scene_index")
+        self.project_dir(project_id)
+        return self.scenes_dir(project_id) / f"scene_{index:02d}.manifest.json"
+
     def line_audio_path(self, project_id: str, line_index: int) -> Path:
         index = self._validate_index(line_index, "line_index")
         self.project_dir(project_id)

@@ -433,6 +433,9 @@ class HyperFramesBridge:
         burn_subtitles: bool = True,
         backend: RenderBackend = "auto",
         fallback_engine: DeterministicRenderEngine | None = None,
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
     ) -> dict[str, Any]:
         """Renderiza la composición a MP4 usando HyperFrames o el motor Playwright base."""
         ws_root = workspace_root or self.workspace.project_dir(project.id)
@@ -531,12 +534,21 @@ class HyperFramesBridge:
         if cues_data:
             words_list = [c for c in cues_data if isinstance(c, WordTimestamp)]
 
+        render_kwargs: dict[str, Any] = {}
+        if image_format is not None:
+            render_kwargs["image_format"] = image_format
+        if jpeg_quality is not None:
+            render_kwargs["jpeg_quality"] = jpeg_quality
+        if parallel_workers is not None:
+            render_kwargs["parallel_workers"] = parallel_workers
+
         try:
             res = engine.render_project(
                 project,
                 scenes,
                 burn_subtitles=burn_subtitles,
                 words=words_list,
+                **render_kwargs,
             )
         except TypeError:
             res = engine.render_project(
@@ -549,7 +561,7 @@ class HyperFramesBridge:
             Path(self.workspace.relative_project_path(project.id, res.output_path)).as_posix()
         )
         sub_path = str(res.subtitles_path) if res.subtitles_path else None
-        return {
+        payload: dict[str, Any] = {
             "job_id": res.job.id,
             "project_id": project.id,
             "status": res.job.status.value,
@@ -565,6 +577,13 @@ class HyperFramesBridge:
             "backend_used": "playwright",
             "composition_html_path": str(index_html),
         }
+        if render_kwargs:
+            payload["image_format"] = getattr(res, "image_format", image_format)
+            payload["jpeg_quality"] = jpeg_quality
+            payload["parallel_workers"] = getattr(
+                res, "parallel_workers", parallel_workers
+            )
+        return payload
 
 
 __all__ = [

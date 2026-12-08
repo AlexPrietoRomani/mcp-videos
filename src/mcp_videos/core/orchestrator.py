@@ -351,6 +351,7 @@ class ProjectOrchestrator:
         html_content: str | None = None,
         prompt: str = "",
         provider: str | None = None,
+        manifest: Mapping[str, Any] | Any = None,
     ) -> dict[str, Any]:
         """Persist or generate one scene and run the headless validation gate."""
 
@@ -384,6 +385,9 @@ class ProjectOrchestrator:
         if not isinstance(html_content, str) or not html_content.strip():
             raise OrchestratorError("html_content no puede estar vacío")
 
+        validator_kwargs: dict[str, Any] = {}
+        if manifest is not None:
+            validator_kwargs["manifest"] = manifest
         scene = self.scene_validator.validate_and_save(
             project_id,
             scene_index,
@@ -395,6 +399,7 @@ class ProjectOrchestrator:
             width=project.width,
             height=project.height,
             workspace=self.workspace,
+            **validator_kwargs,
         )
         scenes_ready = self._refresh_scene_status(project_id)
         return self._scene_payload(scene, scenes_ready=scenes_ready)
@@ -444,6 +449,9 @@ class ProjectOrchestrator:
         fps: int | None = None,
         output_filename: str = "final.mp4",
         backend: Literal["auto", "hyperframes", "playwright"] = "auto",
+        image_format: str | None = None,
+        jpeg_quality: int | None = None,
+        parallel_workers: int | None = None,
     ) -> dict[str, Any]:
         """Render every validated scene into the project ``final.mp4``."""
 
@@ -467,6 +475,14 @@ class ProjectOrchestrator:
         workspace_root = self.workspace.project_dir(project.id)
         output_mp4_path = self.workspace.output_dir(project.id) / output_filename
 
+        render_kwargs: dict[str, Any] = {}
+        if image_format is not None:
+            render_kwargs["image_format"] = image_format
+        if jpeg_quality is not None:
+            render_kwargs["jpeg_quality"] = jpeg_quality
+        if parallel_workers is not None:
+            render_kwargs["parallel_workers"] = parallel_workers
+
         return self.hyperframes_bridge.render_project(
             project,
             scenes,
@@ -476,6 +492,7 @@ class ProjectOrchestrator:
             burn_subtitles=burn_subtitles,
             backend=backend,
             fallback_engine=self.render_engine,
+            **render_kwargs,
         )
 
     def audit_project_visuals(

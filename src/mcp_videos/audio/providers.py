@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib
+import json
 import logging
 import math
 import os
@@ -58,6 +60,121 @@ class TTSProviderError(RuntimeError):
 
 class TTSConfigurationError(TTSProviderError):
     """Raised when a provider is missing required configuration or credentials."""
+
+
+@dataclass(frozen=True)
+class WordTiming:
+    """One word timing returned by a TTS provider (e.g. ElevenLabs)."""
+
+    word: str
+    start_ms: int
+    end_ms: int
+    confidence: float = 1.0
+    source: str = "provider"
+
+    # Dict-like access for callers expecting mapping payloads
+    def __getitem__(self, key: str) -> object:
+        return getattr(self, key)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and hasattr(self, key)
+
+    def get(self, key: str, default: object = None) -> object:
+        return getattr(self, key, default)
+
+    def keys(self):  # type: ignore[no-untyped-def]
+        return ("word", "start_ms", "end_ms", "confidence", "source")
+
+    def items(self):  # type: ignore[no-untyped-def]
+        return [(key, getattr(self, key)) for key in self.keys()]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "word": self.word,
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "confidence": self.confidence,
+            "source": self.source,
+        }
+
+
+@dataclass(frozen=True)
+class SynthesisDetails:
+    """Result of a synthesis including provenance and optional word timings."""
+
+    path: Path
+    engine_actual: str | None = None
+    fallback_reason: str | None = None
+    word_timings: list[WordTiming] | None = None
+
+
+# Alias
+ProviderSynthesisResult = SynthesisDetails
+TTSResult = SynthesisDetails
+
+
+def _truthy(value: object) -> bool:
+    return value is True or (
+        isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+    )
+
+
+def parse_elevenlabs_alignment(alignment: object) -> list[WordTiming]:
+    """Convert ElevenLabs character alignment into word timings."""
+
+    if not isinstance(alignment, dict):
+        return []
+    characters = alignment.get("characters") or []
+    starts = (
+        alignment.get("character_start_times_seconds")
+        or alignment.get("character_start_times")
+        or []
+    )
+    ends = (
+        alignment.get("character_end_times_seconds") or alignment.get("character_end_times") or []
+    )
+    timings: list[WordTiming] = []
+    buffer: list[str] = []
+    buffer_start: int | None = None
+    buffer_end: int | None = None
+
+    def flush() -> None:
+        nonlocal buffer_start, buffer_end
+        if buffer and buffer_start is not None and buffer_end is not None:
+            word = "".join(buffer)
+            if word:
+                timings.append(
+                    WordTiming(
+                        word=word,
+                        start_ms=round(buffer_start),
+                        end_ms=round(buffer_end),
+                        confidence=1.0,
+                        source="provider",
+                    )
+                )
+        buffer.clear()
+        buffer_start = None
+        buffer_end = None
+
+    for index, character in enumerate(characters):
+        char_str = str(character)
+        if char_str.isspace():
+            flush()
+            continue
+        try:
+            start_s = float(starts[index]) * 1000 if index < len(starts) else 0.0
+        except (TypeError, ValueError):
+            start_s = 0.0
+        try:
+            end_s = float(ends[index]) * 1000 if index < len(ends) else start_s + 1
+        except (TypeError, ValueError):
+            end_s = start_s + 1
+        if buffer_start is None:
+            buffer_start = start_s
+        buffer_end = end_s
+        buffer.append(char_str)
+    flush()
+    return timings
 
 
 @dataclass(frozen=True)
@@ -448,6 +565,22 @@ def _write_temporary_audio(suffix: str) -> Path:
     return Path(name)
 
 
+def _fallback_reason_for(engine: VoiceEngine, voice: VoiceProfile) -> str:
+    if engine is VoiceEngine.KOKORO:
+        if not (voice.config.get("model_path") or voice.config.get("kokoro_model_path")):
+            return "kokoro sin model_path/voices_path; fallback local formantico"
+        return "kokoro no disponible; fallback local formantico"
+    if engine is VoiceEngine.EDGE_TTS:
+        return "edge_tts no disponible o fallo; fallback local formantico"
+    if engine is VoiceEngine.PIPER:
+        return "piper no disponible; fallback local formantico"
+    if engine is VoiceEngine.XTTS:
+        return "xtts no disponible; fallback local formantico"
+    if engine is VoiceEngine.F5:
+        return "f5 no disponible; fallback local formantico"
+    return f"{engine.value} no disponible; fallback local formantico"
+
+
 def _canonicalize_generated_audio(source: Path, output_path: Path) -> Path:
     if source.resolve() == output_path.resolve():
         return output_path
@@ -457,6 +590,49 @@ def _canonicalize_generated_audio(source: Path, output_path: Path) -> Path:
 
 class TTSProvider(ABC):
     """Strategy interface implemented by every TTS backend."""
+
+    engine_actual: str | None = None
+    fallback_reason: str | None = None
+    word_timings: list[WordTiming] | None = None
+    last_word_timings: list[WordTiming] | None = None
+    # Aliases populated alongside the canonical attributes
+    last_engine_actual: str | None = None
+    last_fallback_reason: str | None = None
+    actual_engine: str | None = None
+
+    def _set_provenance(
+        self,
+        engine_actual: str | None,
+        fallback_reason: str | None = None,
+        word_timings: list[WordTiming] | None = None,
+    ) -> None:
+        value = engine_actual.value if hasattr(engine_actual, "value") else engine_actual
+        text_value = str(value) if value is not None else None
+        self.engine_actual = text_value
+        self.last_engine_actual = text_value
+        self.actual_engine = text_value
+        self.fallback_reason = fallback_reason
+        self.last_fallback_reason = fallback_reason
+        self.word_timings = list(word_timings) if word_timings is not None else None
+        self.last_word_timings = self.word_timings
+
+    def synthesize_with_details(
+        self,
+        text: str,
+        voice: VoiceProfile,
+        output_path: Path | str,
+    ) -> SynthesisDetails:
+        path = Path(self.synthesize_to_wav(text, voice, output_path))
+        timings = getattr(self, "word_timings", None)
+        return SynthesisDetails(
+            path=path,
+            engine_actual=getattr(self, "engine_actual", None),
+            fallback_reason=getattr(self, "fallback_reason", None),
+            word_timings=list(timings) if timings else None,
+        )
+
+    # Alias that forces/returns timings when the backend supports them
+    synthesize_with_timestamps = synthesize_with_details
 
     @abstractmethod
     def synthesize_to_wav(
@@ -492,15 +668,22 @@ class PresetLocalProvider(TTSProvider):
         )
 
         engine = _resolve_engine(voice)
+        self._set_provenance(engine.value, None, None)
         if engine is VoiceEngine.EDGE_TTS and self._synthesize_edge_tts(
             content, voice, target, speed
         ):
+            self._set_provenance(engine.value, None, None)
             return target
         if engine is VoiceEngine.KOKORO and self._synthesize_kokoro(content, voice, target, speed):
+            self._set_provenance(engine.value, None, None)
             return target
         if engine is VoiceEngine.PIPER and self._synthesize_piper(content, voice, target):
+            self._set_provenance(engine.value, None, None)
             return target
 
+        reason = _fallback_reason_for(engine, voice)
+        logger.warning("%s; se usara fallback local formantico", reason)
+        self._set_provenance("local_formant_fallback", reason, None)
         profile = _profile_from_preset(voice)
         samples, sample_rate = _synthesize_acoustic(content, profile, speed)
         return _write_pcm16_wav(target, samples, sample_rate)
@@ -690,13 +873,19 @@ class ZeroShotCloneProvider(TTSProvider):
             maximum=2.0,
         )
         engine = _resolve_engine(voice)
+        self._set_provenance(engine.value, None, None)
         if engine is VoiceEngine.XTTS and self._synthesize_xtts(
             content, voice, sample_path, target, speed
         ):
+            self._set_provenance(engine.value, None, None)
             return target
         if engine is VoiceEngine.F5 and self._synthesize_f5(content, voice, sample_path, target):
+            self._set_provenance(engine.value, None, None)
             return target
 
+        reason = _fallback_reason_for(engine, voice)
+        logger.warning("%s; se usara clon local formantico guiado por F0", reason)
+        self._set_provenance("local_formant_fallback", reason, None)
         profile = _profile_from_sample(voice)
         samples, sample_rate = _synthesize_acoustic(content, profile, speed)
         return _write_pcm16_wav(target, samples, sample_rate)
@@ -792,10 +981,15 @@ class CloudAPITTSProvider(TTSProvider):
         *,
         client: httpx.Client | None = None,
         timeout: float = 60.0,
+        with_timestamps: bool = False,
+        use_with_timestamps: bool = False,
     ) -> None:
         self.settings = settings or AppSettings()
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout, follow_redirects=True)
+        self.with_timestamps = bool(with_timestamps or use_with_timestamps)
+        self.use_with_timestamps = self.with_timestamps
+        self._set_provenance(None, None, None)
 
     def close(self) -> None:
         if self._owns_client:
@@ -817,13 +1011,125 @@ class CloudAPITTSProvider(TTSProvider):
         target = Path(output_path).expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
         engine = _resolve_engine(voice)
+        self._set_provenance(engine.value, None, None)
+        if engine is VoiceEngine.ELEVENLABS and self._should_use_with_timestamps(voice):
+            return self._synthesize_elevenlabs_with_timestamps(content, voice, target)
         if engine is VoiceEngine.ELEVENLABS:
             response = self._request_elevenlabs(content, voice)
         elif engine is VoiceEngine.OPENAI:
             response = self._request_openai(content, voice)
         else:
             raise TTSConfigurationError(f"motor de API no soportado: {engine.value}")
-        return self._persist_response(response, target)
+        result = self._persist_response(response, target)
+        self._set_provenance(engine.value, None, getattr(self, "word_timings", None))
+        return result
+
+    def _should_use_with_timestamps(self, voice: VoiceProfile) -> bool:
+        if getattr(self, "with_timestamps", False) or getattr(self, "use_with_timestamps", False):
+            return True
+        for key in (
+            "with_timestamps",
+            "use_with_timestamps",
+            "elevenlabs_with_timestamps",
+            "with_timestamp",
+            "timestamps",
+            "use_timestamps",
+            "with_word_timestamps",
+        ):
+            if key in voice.config and _truthy(voice.config.get(key)):
+                return True
+        return False
+
+    def synthesize_with_timestamps(  # type: ignore[override]
+        self,
+        text: str,
+        voice: VoiceProfile,
+        output_path: Path | str,
+    ) -> SynthesisDetails:
+        """Force ElevenLabs ``/with-timestamps`` and return details incl. word timings."""
+
+        content = _validate_text(text)
+        target = Path(output_path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        engine = _resolve_engine(voice)
+        if engine is not VoiceEngine.ELEVENLABS:
+            path = self.synthesize_to_wav(content, voice, target)
+            return SynthesisDetails(
+                path=Path(path),
+                engine_actual=getattr(self, "engine_actual", None),
+                fallback_reason=getattr(self, "fallback_reason", None),
+                word_timings=getattr(self, "word_timings", None),
+            )
+        path = self._synthesize_elevenlabs_with_timestamps(content, voice, target)
+        return SynthesisDetails(
+            path=Path(path),
+            engine_actual=getattr(self, "engine_actual", None),
+            fallback_reason=getattr(self, "fallback_reason", None),
+            word_timings=list(self.word_timings) if self.word_timings else None,
+        )
+
+    def _synthesize_elevenlabs_with_timestamps(
+        self, text: str, voice: VoiceProfile, target: Path
+    ) -> Path:
+        api_key = (self.settings.elevenlabs_api_key or "").strip()
+        if not api_key:
+            raise TTSConfigurationError("ELEVENLABS_API_KEY es obligatoria")
+        voice_id = str(
+            voice.config.get("voice_id")
+            or voice.config.get("voice_code")
+            or voice.config.get("speaker_id")
+            or ""
+        ).strip()
+        if not voice_id:
+            raise TTSConfigurationError("la voz de ElevenLabs requiere config['voice_id']")
+        payload: dict[str, Any] = {
+            "text": text,
+            "model_id": str(voice.config.get("model_id", "eleven_multilingual_v2")),
+        }
+        if isinstance(voice.config.get("voice_settings"), dict):
+            payload["voice_settings"] = voice.config["voice_settings"]
+        url = ELEVENLABS_ENDPOINT.format(voice_id=voice_id) + "/with-timestamps"
+        try:
+            response = self._client.post(
+                url,
+                headers={"xi-api-key": api_key, "Accept": "application/json"},
+                json=payload,
+            )
+        except httpx.HTTPError as exc:
+            raise TTSProviderError(f"ElevenLabs no respondió: {exc}") from exc
+        if response.status_code >= 400:
+            detail = response.text[:600] if response.content else ""
+            raise TTSProviderError(f"la API TTS respondió HTTP {response.status_code}: {detail}")
+        try:
+            document = response.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise TTSProviderError("ElevenLabs /with-timestamps no devolvió JSON válido") from exc
+        if not isinstance(document, dict):
+            raise TTSProviderError("ElevenLabs /with-timestamps no devolvió un objeto JSON")
+        audio_b64 = document.get("audio_base64") or document.get("audio") or ""
+        if not audio_b64:
+            raise TTSProviderError("ElevenLabs /with-timestamps no devolvió audio_base64")
+        try:
+            audio_bytes = base64.b64decode(str(audio_b64), validate=False)
+        except Exception as exc:
+            raise TTSProviderError(f"audio_base64 de ElevenLabs inválido: {exc}") from exc
+        if not audio_bytes:
+            raise TTSProviderError("la API TTS devolvió una respuesta vacía")
+        alignment = document.get("alignment") or document.get("normalized_alignment") or {}
+        timings = parse_elevenlabs_alignment(alignment)
+        temporary = _write_temporary_audio(".bin")
+        try:
+            temporary.write_bytes(audio_bytes)
+            try:
+                convert_to_pcm_wav(temporary, target, sample_rate=SAMPLE_RATE_HZ)
+            except AudioProcessingError as exc:
+                raise TTSProviderError(
+                    f"la respuesta TTS no es un audio decodificable: {exc}"
+                ) from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+        self._set_provenance("elevenlabs", None, timings)
+        return target
 
     def _request_elevenlabs(self, text: str, voice: VoiceProfile) -> httpx.Response:
         api_key = (self.settings.elevenlabs_api_key or "").strip()
@@ -943,10 +1249,15 @@ __all__ = [
     "CloudAPITTSProvider",
     "LocalPresetProvider",
     "PresetLocalProvider",
+    "ProviderSynthesisResult",
+    "SynthesisDetails",
     "TTSConfigurationError",
     "TTSProvider",
     "TTSProviderError",
+    "TTSResult",
+    "WordTiming",
     "ZeroShotCloneProvider",
     "extract_f0_hz",
     "get_tts_provider",
+    "parse_elevenlabs_alignment",
 ]

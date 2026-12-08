@@ -274,6 +274,11 @@ def build_system_prompt(
             ),
             "Resalta la palabra activa y mantén la tipografía legible en móvil vertical.",
             (
+                "Marca con data-preview-only todo overlay de debug (tira de "
+                "cues, timecode): en el MP4 solo se quema la pista ASS en la "
+                "banda segura, nunca ambos sistemas a la vez."
+            ),
+            (
                 "Incluye diagramas SVG técnicos animados, contadores de telemetría "
                 "y una barra de progreso."
             ),

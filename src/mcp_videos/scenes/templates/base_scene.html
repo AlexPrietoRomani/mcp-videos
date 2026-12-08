@@ -83,11 +83,18 @@
     letter-spacing: 0.12em;
     font-size: 24px;
   }
+  /* Modo render MP4: el timecode de debug solo vive en el Preview Web */
+  .render-mode .clock,
+  .render-mode .word-cues,
+  .render-mode .word-cue,
+  .render-mode [data-preview-only] {
+    display: none !important;
+  }
 </style>
 </head>
 <body>
   <main class="scene" id="scene-root" data-duration-ms="{{DURATION_MS}}">
-    <p class="clock" id="scene-clock">0.00 s</p>
+    <p class="clock" id="scene-clock" data-preview-only="timecode">0.00 s</p>
     <h1 class="title">{{TITLE}}</h1>
     <div class="content">{{BODY}}</div>
     <div class="progress"><span id="scene-progress"></span></div>
