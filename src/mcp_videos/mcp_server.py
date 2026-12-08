@@ -10,6 +10,7 @@ except ModuleNotFoundError:  # pragma: no cover - mcp >= 2 renamed FastMCP to MC
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from mcp_videos.core.orchestrator import ProjectOrchestrator
+from mcp_videos.scenes.figure_catalog import list_figures as list_catalog_figures
 
 mcp = FastMCP("mcp-videos")
 
@@ -50,9 +51,19 @@ def register_voice(
     sample_wav_path: str | None = None,
     language: str = "es",
     config: dict[str, Any] | None = None,
+    gender: str | None = None,
+    accent: str | None = None,
+    style_tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Register a preset voice or clone one from a 3-30 second WAV sample."""
 
+    casting: dict[str, Any] = {}
+    if gender is not None:
+        casting["gender"] = gender
+    if accent is not None:
+        casting["accent"] = accent
+    if style_tags is not None:
+        casting["style_tags"] = style_tags
     try:
         return get_orchestrator().register_voice(
             voice_id,
@@ -62,19 +73,160 @@ def register_voice(
             sample_wav_path=sample_wav_path,
             language=language,
             config=config,
+            **casting,
         )
     except Exception as error:
         return _error_payload(error)
 
 
 @mcp.tool()
-def list_voices(language: str | None = None) -> list[dict[str, Any]]:
-    """List the available voices, optionally filtered by language (es/en)."""
+def list_voices(
+    language: str | None = None,
+    gender: str | None = None,
+    accent: str | None = None,
+    mode: str | None = None,
+) -> list[dict[str, Any]]:
+    """List voices, optionally filtered by language/gender/accent/mode (Fase 8)."""
 
+    filters: dict[str, Any] = {}
+    if gender is not None:
+        filters["gender"] = gender
+    if accent is not None:
+        filters["accent"] = accent
+    if mode is not None:
+        filters["mode"] = mode
     try:
-        return get_orchestrator().list_voices(language)
+        return get_orchestrator().list_voices(language, **filters)
     except Exception as error:
         return [_error_payload(error)]
+
+
+@mcp.tool()
+def list_figure_catalog(
+    category: str | None = None,
+    aspect_ratio: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """List the declarative catalog of creatable figures, including ``custom_figure``."""
+
+    try:
+        return [
+            spec.model_dump(mode="json")
+            for spec in list_catalog_figures(
+                category=category,
+                aspect_ratio=aspect_ratio,
+                search=search,
+            )
+        ]
+    except Exception as error:
+        return [_error_payload(error)]
+
+
+@mcp.tool()
+def configure_video_brief(
+    project_id: str,
+    voice_mode: str,
+    speaker_count: int,
+    script_tone: str,
+    visual_style: str,
+    figure_ids: list[str],
+    voice_cast: list[dict[str, Any]] | None = None,
+    custom_figure_spec: str | None = None,
+    language: str = "es",
+    aspect_ratio: str = "9:16",
+    target_duration_s: int = 35,
+    palette: str = "dark_neon",
+    burn_subtitles: bool = True,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Configura el brief creativo, resuelve el casting y lo persiste (Fase 8).
+
+    ``voice_mode`` es ``monologue`` (1 voz) o ``dialogue`` (>= 2 voces);
+    ``voice_cast`` admite por hablante ``role``, ``gender``
+    (female/male/neutral/any), ``accent``, ``mode`` (preset/clone/any),
+    ``voice_id`` explícito y ``reference_audio_path`` para clonación.
+    """
+
+    brief_data: dict[str, Any] = {
+        "voice_mode": voice_mode,
+        "speaker_count": speaker_count,
+        "script_tone": script_tone,
+        "visual_style": visual_style,
+        "figure_ids": figure_ids,
+        "language": language,
+        "aspect_ratio": aspect_ratio,
+        "target_duration_s": target_duration_s,
+        "palette": palette,
+        "burn_subtitles": burn_subtitles,
+        "notes": notes,
+    }
+    if voice_cast is not None:
+        brief_data["voice_cast"] = voice_cast
+    if custom_figure_spec is not None:
+        brief_data["custom_figure_spec"] = custom_figure_spec
+    try:
+        return get_orchestrator().configure_video_brief(project_id, brief_data)
+    except Exception as error:
+        return _error_payload(error)
+
+
+@mcp.tool()
+def get_project_brief(project_id: str) -> dict[str, Any] | None:
+    """Devuelve el brief creativo persistido del proyecto, o ``None`` si falta."""
+
+    try:
+        return get_orchestrator().get_project_brief(project_id)
+    except Exception as error:
+        return _error_payload(error)
+
+
+@mcp.prompt()
+def video_production_intake(topic: str = "") -> str:
+    """Guía estructurada de intake creativo antes de generar guion o escenas.
+
+    El cliente MCP hace estas preguntas al usuario y solo después llama a
+    ``configure_video_brief``; no redacta guion ni escenas antes del brief.
+    """
+
+    topic_text = topic.strip() or "(tema aún por definir)"
+    return (
+        "Guía de intake de producción de video — completa estos pasos con el "
+        f"usuario ANTES de generar guion o escenas. Tema: {topic_text}.\n"
+        "\n"
+        "1. Voces: ¿monólogo o diálogo multi-voz?\n"
+        "   - Pregunta si quiere 1 voz (`voice_mode='monologue'`, "
+        "`speaker_count=1`) o N voces (`voice_mode='dialogue'`, "
+        "`speaker_count>=2`). Una sola voz es más directa; el diálogo reparte "
+        "roles (narrador, invitado, participante...).\n"
+        "2. Reparto (`voice_cast`, uno por hablante, en orden):\n"
+        "   - Para cada hablante pregunta el rol, el género de la voz "
+        "(`female`/`male`/`neutral`/`any`), el acento/variante regional si "
+        "importa (ej. `es-ES`, `es-MX`, `es-CO`) y si prefiere una voz "
+        "`preset` del catálogo (ver `list_voices`) o una voz `clone` con su "
+        "muestra (campo `reference_audio_path`).\n"
+        "   - Si el usuario ya sabe qué voz quiere, acepta un `voice_id` "
+        "explícito; si no, deja `gender`/`accent` y el sistema resuelve voces "
+        "distintas automáticamente sin repetir.\n"
+        "3. Tono del guion (`script_tone`): elige uno entre "
+        "`divulgativo_dinamico`, `academico_riguroso`, `humor_sarcastico`, "
+        "`ejecutivo_conciso` o `storytelling`.\n"
+        "4. Estilo visual y paleta: elige `visual_style` entre "
+        "`graficos_estadisticos`, `isometrico_3d`, `motion_graphics_2d`, "
+        "`diagramas_flujo` o `mixto`, y `palette` entre `dark_neon`, "
+        "`editorial_claro` o `cientifico_3b1b`.\n"
+        "5. Figuras (`figure_ids`): consulta antes `list_figure_catalog` y "
+        "ofrece al usuario las figuras creables (IDs) que encajen con el "
+        "tema. Si ninguna encaja, elige `custom_figure` y pide la "
+        "`custom_figure_spec` libre (qué debe mostrar, datos y parámetros) "
+        "en lenguaje natural.\n"
+        "6. Duración y formato: pregunta la duración objetivo "
+        "(`target_duration_s`, defecto 35 s) y el `aspect_ratio` (`9:16` "
+        "vertical-short, `16:9`, `1:1` o `4:5`), más `language` y si quiere "
+        "subtítulos quemados (`burn_subtitles`).\n"
+        "7. Cierre: presenta un resumen del brief, llama a "
+        "`configure_video_brief(project_id, ...)` con las respuestas y solo "
+        "entonces genera guion y escenas usando el `resolved_cast` devuelto."
+    )
 
 
 @mcp.tool()
@@ -216,8 +368,11 @@ if __name__ == "__main__":
 __all__ = [
     "FastMCP",
     "audit_project_visuals",
+    "configure_video_brief",
     "create_project",
     "get_orchestrator",
+    "get_project_brief",
+    "list_figure_catalog",
     "list_voices",
     "main",
     "mcp",
@@ -226,4 +381,5 @@ __all__ = [
     "save_and_validate_scene",
     "set_orchestrator",
     "synthesize_dialogue",
+    "video_production_intake",
 ]

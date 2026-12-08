@@ -16,6 +16,8 @@ from typing import Any
 
 from mcp_videos.scenes.pacing import PacingReport, validate_pacing
 
+MAX_AV_DURATION_DRIFT_S = 0.75
+
 
 @dataclass
 class RenderQAReport:
@@ -87,6 +89,14 @@ def _fps_of(stream: dict[str, Any]) -> float:
         return 0.0
 
 
+def _stream_duration_s(stream: dict[str, Any]) -> float | None:
+    try:
+        value = float(stream.get("duration") or 0)
+    except (TypeError, ValueError):
+        return None
+    return value or None
+
+
 def summarize_probe(probe: dict[str, Any]) -> dict[str, Any]:
     """Resume un JSON de ffprobe en campos comprobables (puro, sin IO)."""
     video = _stream(probe, "video")
@@ -114,6 +124,8 @@ def summarize_probe(probe: dict[str, Any]) -> dict[str, Any]:
         "fps": _fps_of(video) if video else 0.0,
         "nb_frames": nb_frames,
         "duration_s": duration_s,
+        "video_duration_s": _stream_duration_s(video),
+        "audio_duration_s": _stream_duration_s(audio),
         "has_video": bool(video),
         "has_audio": bool(audio),
     }
@@ -141,8 +153,18 @@ def qa_rendered_video(
         if not summary["has_audio"]:
             errors.append("qa: el MP4 no tiene stream de audio")
         if expected_frames is not None and summary["nb_frames"] != expected_frames:
+            errors.append(f"qa: nb_frames={summary['nb_frames']} != esperado {expected_frames}")
+        video_duration = summary.get("video_duration_s")
+        audio_duration = summary.get("audio_duration_s")
+        if (
+            isinstance(video_duration, float)
+            and isinstance(audio_duration, float)
+            and abs(video_duration - audio_duration) > MAX_AV_DURATION_DRIFT_S
+        ):
             errors.append(
-                f"qa: nb_frames={summary['nb_frames']} != esperado {expected_frames}"
+                "qa: duraciones audio/video desincronizadas "
+                f"(video={video_duration:.3f}s, audio={audio_duration:.3f}s); "
+                "posible cola de audio cortada por -frames:v"
             )
     pacing = validate_pacing(scenes, manifests, **pacing_kwargs) if scenes else None
     if pacing is not None:

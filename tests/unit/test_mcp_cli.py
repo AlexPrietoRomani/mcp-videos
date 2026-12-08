@@ -19,7 +19,10 @@ from mcp_videos.cli import SystemCheckResult
 
 EXPECTED_TOOLS = {
     "audit_project_visuals",
+    "configure_video_brief",
     "create_project",
+    "get_project_brief",
+    "list_figure_catalog",
     "list_voices",
     "register_voice",
     "render_project_video",
@@ -204,6 +207,19 @@ class FakeOrchestrator:
             "composition_html_path": f"/workspaces/{project_id}/hyperframes/index.html",
             "report": {"scenes_checked": 2, "errors": []},
         }
+
+    def configure_video_brief(self, project_id: str, brief_data: dict[str, Any]) -> dict[str, Any]:
+        self._record("configure_video_brief", project_id=project_id, brief_data=brief_data)
+        return {
+            "project_id": project_id,
+            "brief": brief_data,
+            "resolved_cast": [{"role": "Narrador", "voice_id": "preset-narrador-es"}],
+            "selected_figures": [],
+        }
+
+    def get_project_brief(self, project_id: str) -> dict[str, Any] | None:
+        self._record("get_project_brief", project_id=project_id)
+        return {"voice_mode": "monologue", "speaker_count": 1}
 
     def build_demo_short(self, project_id: str, **kwargs: Any) -> dict[str, Any]:
         self._record("build_demo_short", project_id=project_id, **kwargs)

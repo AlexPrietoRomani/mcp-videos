@@ -13,6 +13,7 @@ import typer
 from mcp_videos import __version__
 from mcp_videos.config import AppSettings
 from mcp_videos.core.orchestrator import DEMO_PROJECT_ID, DEMO_TITLE, ProjectOrchestrator
+from mcp_videos.scenes.figure_catalog import list_figures
 
 CHROMIUM_BINARIES = (
     "chromium",
@@ -40,9 +41,7 @@ WINDOWS_CHROME_SYSTEM_PATHS = (
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 )
 
-MAC_CHROME_SYSTEM_PATHS = (
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-)
+MAC_CHROME_SYSTEM_PATHS = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",)
 
 app = typer.Typer(
     name="mcp-videos",
@@ -306,20 +305,207 @@ def doctor(
 @app.command()
 def voices(
     language: str | None = typer.Option(None, "--language", help="Filtra por idioma (es/en)."),
+    gender: str | None = typer.Option(
+        None, "--gender", help="Filtra por género vocal (female/male/neutral)."
+    ),
+    accent: str | None = typer.Option(
+        None, "--accent", help="Filtra por acento o variante regional (ej. es-MX)."
+    ),
+    mode: str | None = typer.Option(None, "--mode", help="Filtra por modo (preset/clone)."),
     as_json: bool = typer.Option(False, "--json", help="Emite la lista en formato JSON."),
 ) -> None:
-    """Lista el catalogo de voces registradas."""
+    """Lista el catalogo de voces registradas, con filtros de casting de la Fase 8."""
+    filters: dict[str, Any] = {}
+    if gender is not None:
+        filters["gender"] = gender
+    if accent is not None:
+        filters["accent"] = accent
+    if mode is not None:
+        filters["mode"] = mode
     try:
-        payload = get_orchestrator().list_voices(language)
+        payload = get_orchestrator().list_voices(language, **filters)
     except Exception as error:
         _abort(error)
         return
     human = [
         f"{voice.get('voice_id')}  [{voice.get('engine')}/{voice.get('mode')}]  "
-        f"{voice.get('name')}  ({voice.get('language')})"
+        f"{voice.get('name')}  ({voice.get('language')}/{voice.get('gender', 'neutral')}"
+        f"/{voice.get('accent', '')})"
         for voice in payload
     ]
     _emit(payload, as_json, human or ["No hay voces registradas."])
+
+
+@app.command()
+def figures(
+    category: str | None = typer.Option(
+        None, "--category", help="Filtra por categoría de figura (chart, diagram, custom...)."
+    ),
+    aspect_ratio: str | None = typer.Option(
+        None, "--aspect-ratio", help="Filtra por formato (9:16, 16:9, 1:1, 4:5)."
+    ),
+    search: str | None = typer.Option(None, "--search", help="Busca en id, nombre o descripción."),
+    as_json: bool = typer.Option(False, "--json", help="Emite el catálogo en formato JSON."),
+) -> None:
+    """Lista el catalogo declarativo de figuras creables, incluida `custom_figure`."""
+    catalog = list_figures(category=category, aspect_ratio=aspect_ratio, search=search)
+    payload = [spec.model_dump(mode="json") for spec in catalog]
+    human = [
+        f"{spec.figure_id}  [{spec.category.value}]  {spec.name} — {spec.description}"
+        for spec in catalog
+    ]
+    _emit(payload, as_json, human or ["No hay figuras en el catálogo."])
+
+
+@app.command("brief")
+def brief(
+    project_id: str | None = typer.Argument(None, help="Slug del proyecto."),
+    project_id_opt: str | None = typer.Option(
+        None, "--project-id", help="Slug del proyecto (alias de la posición)."
+    ),
+    voice_mode: str | None = typer.Option(
+        None, "--voice-mode", help="Modo de voces: monologue (1) o dialogue (>= 2)."
+    ),
+    speakers: int | None = typer.Option(
+        None, "--speakers", "--speaker-count", help="Número de hablantes (>= 1)."
+    ),
+    gender: str | None = typer.Option(
+        None,
+        "--gender",
+        help="Género(s) de casting separados por comas (female/male/neutral/any).",
+    ),
+    accent: str = typer.Option("", "--accent", help="Acento preferido para el casting."),
+    tone: str | None = typer.Option(
+        None,
+        "--tone",
+        "--script-tone",
+        help="Tono del guion: divulgativo_dinamico, academico_riguroso, "
+        "humor_sarcastico, ejecutivo_conciso o storytelling.",
+    ),
+    style: str | None = typer.Option(
+        None,
+        "--style",
+        "--visual-style",
+        help="Estilo visual: graficos_estadisticos, isometrico_3d, "
+        "motion_graphics_2d, diagramas_flujo o mixto.",
+    ),
+    figures: str | None = typer.Option(
+        None, "--figures", help="figure_ids del catálogo separados por comas."
+    ),
+    custom_figure: str | None = typer.Option(
+        None,
+        "--custom-figure",
+        "--custom-figure-spec",
+        help="Especificación libre para custom_figure.",
+    ),
+    language: str = typer.Option("es", "--language", help="Idioma del brief."),
+    aspect_ratio: str = typer.Option(
+        "9:16", "--aspect-ratio", help="Formato (9:16, 16:9, 1:1, 4:5)."
+    ),
+    target_duration_s: int = typer.Option(
+        35, "--target-duration-s", "--duration-s", help="Duración objetivo en segundos."
+    ),
+    palette: str = typer.Option(
+        "dark_neon",
+        "--palette",
+        help="Paleta: dark_neon, editorial_claro o cientifico_3b1b.",
+    ),
+    burn_subtitles: bool = typer.Option(
+        True, "--burn-subtitles/--no-burn-subtitles", help="Quema subtítulos en el MP4."
+    ),
+    notes: str = typer.Option("", "--notes", help="Notas creativas libres."),
+    voice_ids: str | None = typer.Option(
+        None, "--voice-ids", help="voice_id explícitos por hablante, separados por comas."
+    ),
+    show: bool = typer.Option(False, "--show", help="Muestra el brief persistido."),
+    as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
+) -> None:
+    """Configura el brief creativo de un proyecto o lo consulta con --show."""
+    target_project_id = project_id or project_id_opt
+    if not target_project_id:
+        _abort(typer.BadParameter("Debe indicar el slug del proyecto."))
+        return
+
+    orchestrator = get_orchestrator()
+    if show:
+        try:
+            stored = orchestrator.get_project_brief(target_project_id)
+        except Exception as error:
+            _abort(error)
+            return
+        payload: dict[str, Any] = (
+            stored if stored is not None else {"project_id": target_project_id, "brief": None}
+        )
+        human = (
+            [f"Brief de {target_project_id}: {stored}"]
+            if stored is not None
+            else [f"El proyecto {target_project_id} aún no tiene brief configurado."]
+        )
+        _emit(payload, as_json, human)
+        return
+
+    speaker_count = speakers if speakers is not None else 1
+    resolved_voice_mode = voice_mode or ("monologue" if speaker_count == 1 else "dialogue")
+
+    genders = [item.strip().casefold() for item in (gender or "").split(",") if item.strip()]
+    explicit_ids = [item.strip() for item in (voice_ids or "").split(",") if item.strip()]
+    voice_cast: list[dict[str, Any]] = []
+    if genders or explicit_ids:
+        roles = ["Narrador", "Invitado"]
+        for index in range(speaker_count):
+            spec: dict[str, Any] = {
+                "role": roles[index] if index < len(roles) else f"Participante {index + 1}",
+                "gender": genders[index] if index < len(genders) else "any",
+            }
+            if accent:
+                spec["accent"] = accent
+            if index < len(explicit_ids):
+                spec["voice_id"] = explicit_ids[index]
+            voice_cast.append(spec)
+
+    figure_ids = [item.strip() for item in (figures or "").split(",") if item.strip()]
+    if custom_figure and "custom_figure" not in figure_ids:
+        figure_ids.append("custom_figure")
+
+    brief_data: dict[str, Any] = {
+        "voice_mode": resolved_voice_mode,
+        "speaker_count": speaker_count,
+        "language": language,
+        "aspect_ratio": aspect_ratio,
+        "target_duration_s": target_duration_s,
+        "palette": palette,
+        "burn_subtitles": burn_subtitles,
+        "notes": notes,
+        "figure_ids": figure_ids,
+    }
+    if tone is not None:
+        brief_data["script_tone"] = tone
+    if style is not None:
+        brief_data["visual_style"] = style
+    if voice_cast:
+        brief_data["voice_cast"] = voice_cast
+    if custom_figure is not None:
+        brief_data["custom_figure_spec"] = custom_figure
+
+    try:
+        payload = orchestrator.configure_video_brief(target_project_id, brief_data)
+    except Exception as error:
+        _abort(error)
+        return
+    cast_lines = [
+        f"  {member.get('role')}: {member.get('voice_id')}"
+        f" ({member.get('gender')}/{member.get('accent', '')})"
+        for member in payload.get("resolved_cast", [])
+    ]
+    _emit(
+        payload,
+        as_json,
+        [
+            f"Brief configurado para {payload.get('project_id', target_project_id)}.",
+            *cast_lines,
+            "figuras: " + ", ".join(figure_ids),
+        ],
+    )
 
 
 @app.command("register-voice")
@@ -340,9 +526,23 @@ def register_voice(
     ] = None,
     language: str = typer.Option("es", "--language", help="Idioma de la voz."),
     config: str | None = typer.Option(None, "--config", help="Config del motor como JSON."),
+    gender: str | None = typer.Option(
+        None, "--gender", help="Género vocal para casting (female/male/neutral)."
+    ),
+    accent: str | None = typer.Option(None, "--accent", help="Acento o variante regional."),
+    style_tags: str | None = typer.Option(
+        None, "--style-tags", help="Etiquetas de estilo separadas por comas."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
 ) -> None:
     """Registra una voz predefinida o clona una voz desde un archivo WAV."""
+    casting: dict[str, Any] = {}
+    if gender is not None:
+        casting["gender"] = gender
+    if accent is not None:
+        casting["accent"] = accent
+    if style_tags is not None:
+        casting["style_tags"] = [tag.strip() for tag in style_tags.split(",") if tag.strip()]
     try:
         payload = get_orchestrator().register_voice(
             voice_id,
@@ -352,6 +552,7 @@ def register_voice(
             sample_wav_path=str(sample) if sample is not None else None,
             language=language,
             config=_parse_config(config),
+            **casting,
         )
     except Exception as error:
         _abort(error)
@@ -588,6 +789,34 @@ def preview(
         create_preview_app(),
         host=host,
         port=port or settings.preview_port,
+    )
+
+
+@app.command("warmup-whisper")
+def warmup_whisper(
+    model: str | None = typer.Option(
+        None, "--model", help="Tamano del modelo faster-whisper (defecto: settings)."
+    ),
+    compute_type: str | None = typer.Option(
+        None, "--compute-type", help="Compute type (defecto: settings, int8)."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
+) -> None:
+    """Precalienta el modelo faster-whisper en la cache local (descarga si falta)."""
+    from mcp_videos.audio.aligner import warmup_whisper_model
+
+    try:
+        payload = warmup_whisper_model(model_size=model, compute_type=compute_type)
+    except Exception as error:
+        _abort(error)
+        return
+    _emit(
+        payload,
+        as_json,
+        [
+            f"faster-whisper listo: {payload['model']} ({payload['compute_type']}, "
+            f"{payload['device']}) en cache local."
+        ],
     )
 
 

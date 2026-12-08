@@ -9,12 +9,15 @@ from datetime import UTC, datetime
 
 from mcp_videos.core.models import (
     DialogueLine,
+    LanguageCode,
     Project,
     ProjectStatus,
     RenderJob,
     RenderStatus,
     Scene,
     ValidationStatus,
+    VoiceGender,
+    VoiceMode,
     VoiceProfile,
     WordTimestamp,
 )
@@ -50,6 +53,27 @@ def _utc_iso(value: datetime | None = None) -> str:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _filter_value(value: object) -> str:
+    """Normaliza un filtro enum/str a su representación persistida en minúsculas."""
+
+    raw = value.value if hasattr(value, "value") else value
+    return str(raw).strip().casefold()
+
+
+def _serialize_brief_json(value: object) -> str | None:
+    """Serializa un brief (str, mapping, secuencia o modelo) a JSON persistible."""
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if hasattr(value, "model_dump"):
+        return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)  # type: ignore[attr-defined]
+    if isinstance(value, (dict, list, tuple)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return str(value)
 
 
 def _voice_from_row(row: sqlite3.Row) -> VoiceProfile:
@@ -156,15 +180,18 @@ class VoiceRepository:
             conn.execute(
                 """
                 INSERT INTO voices (
-                    id, name, engine, mode, language, sample_wav_path,
-                    config_json, created_at
+                    id, name, engine, mode, language, gender, accent, style_tags,
+                    sample_wav_path, config_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     name = excluded.name,
                     engine = excluded.engine,
                     mode = excluded.mode,
                     language = excluded.language,
+                    gender = excluded.gender,
+                    accent = excluded.accent,
+                    style_tags = excluded.style_tags,
                     sample_wav_path = excluded.sample_wav_path,
                     config_json = excluded.config_json
                 """,
@@ -174,6 +201,9 @@ class VoiceRepository:
                     voice.engine.value,
                     voice.mode.value,
                     voice.language.value,
+                    VoiceGender(voice.gender).value,
+                    voice.accent or "",
+                    json.dumps(list(voice.style_tags), ensure_ascii=False),
                     voice.sample_wav_path,
                     json.dumps(voice.config, ensure_ascii=False, sort_keys=True),
                     created_at,
@@ -198,12 +228,40 @@ class VoiceRepository:
             raise VoiceNotFoundError(f"Voz no registrada: {voice_id}")
         return voice
 
-    def list_all(self) -> list[VoiceProfile]:
-        """List every voice ordered by its canonical id."""
+    def list_all(
+        self,
+        language: str | LanguageCode | None = None,
+        *,
+        gender: str | VoiceGender | None = None,
+        accent: str | None = None,
+        mode: str | VoiceMode | None = None,
+    ) -> list[VoiceProfile]:
+        """List voices ordered by id, optionally filtered by language/gender/accent/mode."""
 
+        clauses: list[str] = []
+        params: list[object] = []
+        if language is not None:
+            clauses.append("language = ?")
+            params.append(_filter_value(language))
+        if gender is not None:
+            clauses.append("gender = ?")
+            params.append(_filter_value(gender))
+        if accent is not None:
+            clauses.append("LOWER(accent) = LOWER(?)")
+            params.append(str(accent).strip())
+        if mode is not None:
+            clauses.append("mode = ?")
+            params.append(_filter_value(mode))
+        query = "SELECT * FROM voices"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY id"
         with self.db.connection() as conn:
-            rows = conn.execute("SELECT * FROM voices ORDER BY id").fetchall()
+            rows = conn.execute(query, params).fetchall()
         return [_voice_from_row(row) for row in rows]
+
+    # Alias descriptivo para el filtrado de casting de la Fase 8.
+    list_filtered = list_all
 
     def delete(self, voice_id: str) -> bool:
         """Delete a voice; referenced voices are protected by ``ON DELETE RESTRICT``."""
@@ -227,10 +285,10 @@ class ProjectRepository:
                 """
                 INSERT INTO projects (
                     id, title, description, width, height, fps,
-                    total_duration_ms, master_audio_path, status,
+                    total_duration_ms, master_audio_path, status, brief_json,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project.id,
@@ -242,6 +300,7 @@ class ProjectRepository:
                     project.total_duration_ms,
                     project.master_audio_path,
                     project.status.value,
+                    _serialize_brief_json(project.brief_json),
                     _utc_iso(project.created_at),
                     _utc_iso(project.updated_at),
                 ),
@@ -258,10 +317,10 @@ class ProjectRepository:
                 """
                 INSERT INTO projects (
                     id, title, description, width, height, fps,
-                    total_duration_ms, master_audio_path, status,
+                    total_duration_ms, master_audio_path, status, brief_json,
                     created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (id) DO UPDATE SET
                     title = excluded.title,
                     description = excluded.description,
@@ -271,6 +330,7 @@ class ProjectRepository:
                     total_duration_ms = excluded.total_duration_ms,
                     master_audio_path = excluded.master_audio_path,
                     status = excluded.status,
+                    brief_json = excluded.brief_json,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -283,6 +343,7 @@ class ProjectRepository:
                     project.total_duration_ms,
                     project.master_audio_path,
                     project.status.value,
+                    _serialize_brief_json(project.brief_json),
                     _utc_iso(project.created_at),
                     _utc_iso(project.updated_at),
                 ),
@@ -342,6 +403,7 @@ class ProjectRepository:
                        total_duration_ms = ?,
                        master_audio_path = ?,
                        status = ?,
+                       brief_json = ?,
                        updated_at = ?
                  WHERE id = ?
                 """,
@@ -354,6 +416,7 @@ class ProjectRepository:
                     project.total_duration_ms,
                     project.master_audio_path,
                     project.status.value,
+                    _serialize_brief_json(project.brief_json),
                     _utc_iso(project.updated_at),
                     project.id,
                 ),
@@ -363,6 +426,43 @@ class ProjectRepository:
             row = conn.execute("SELECT * FROM projects WHERE id = ?", (project.id,)).fetchone()
         assert row is not None
         return _project_from_row(row)
+
+    def get_brief_json(self, project_id: str) -> str | None:
+        """Return the serialized brief of a project, or ``None`` when unset/missing."""
+
+        project = self.get(project_id)
+        return project.brief_json if project is not None else None
+
+    def get_brief(self, project_id: str) -> dict[str, object] | None:
+        """Return the parsed brief mapping of a project, or ``None`` when unset."""
+
+        raw = self.get_brief_json(project_id)
+        if raw is None:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def update_brief_json(self, project_id: str, brief_json: object) -> Project:
+        """Persist the serialized brief (str/mapping/model) and touch ``updated_at``."""
+
+        payload = _serialize_brief_json(brief_json)
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE projects SET brief_json = ?, updated_at = ? WHERE id = ?",
+                (payload, _utc_iso(), project_id),
+            )
+            if cursor.rowcount == 0:
+                raise ProjectNotFoundError(f"Proyecto no registrado: {project_id}")
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        assert row is not None
+        return _project_from_row(row)
+
+    # Aliases para el resolvedor de casting de la Fase 8 (SF8.2).
+    update_brief = update_brief_json
+    set_brief_json = update_brief_json
 
     def delete(self, project_id: str) -> bool:
         """Delete a project and cascade its lines, words, scenes and jobs."""
@@ -633,9 +733,7 @@ class SceneRepository:
         assert row is not None
         return _scene_from_row(row)
 
-    def update_html_sha256(
-        self, project_id: str, scene_index: int, html_sha256: str
-    ) -> Scene:
+    def update_html_sha256(self, project_id: str, scene_index: int, html_sha256: str) -> Scene:
         """Persist the approved HTML digest used by the render engine gate."""
 
         with self.db.transaction() as conn:

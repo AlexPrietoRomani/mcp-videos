@@ -2,6 +2,15 @@
 
 from typing import TYPE_CHECKING, Any
 
+from mcp_videos.core.brief import (
+    BriefVoiceMode,
+    ScriptTone,
+    SpeakerCastSpec,
+    VideoBrief,
+    VisualPalette,
+    VisualStyle,
+    VoiceCastMember,
+)
 from mcp_videos.core.models import (
     SLUG_RE,
     SUPPORTED_FPS,
@@ -60,6 +69,7 @@ __all__ = [
     "PROJECT_SUBDIRS",
     "SLUG_RE",
     "SUPPORTED_FPS",
+    "BriefVoiceMode",
     "DialogueLine",
     "DialogueTimeline",
     "DomainModel",
@@ -77,8 +87,14 @@ __all__ = [
     "RenderStatus",
     "Scene",
     "SceneGenerationUnavailableError",
+    "ScriptTone",
+    "SpeakerCastSpec",
     "TimelineCoverageError",
     "ValidationStatus",
+    "VideoBrief",
+    "VisualPalette",
+    "VisualStyle",
+    "VoiceCastMember",
     "VoiceEngine",
     "VoiceMode",
     "VoiceProfile",

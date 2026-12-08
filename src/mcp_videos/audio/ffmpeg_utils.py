@@ -139,14 +139,53 @@ def convert_to_pcm_wav(
 
 def _silence_trim_filter(threshold_db: float) -> str:
     threshold = f"{threshold_db:g}dB"
-    return (
+    stage = (
         "silenceremove="
-        f"start_periods=1:start_duration=0:start_threshold={threshold},"
-        "areverse,"
-        "silenceremove="
-        f"start_periods=1:start_duration=0:start_threshold={threshold},"
-        "areverse"
+        f"start_periods=1:start_duration=0:"
+        f"start_threshold={threshold}:detection=peak"
     )
+    return f"{stage},areverse,{stage},areverse"
+
+
+def _peak_dbfs_wav(path: Path) -> float | None:
+    """Devuelve el pico en dBFS de un WAV PCM16, o None si no es legible asi."""
+    try:
+        with wave.open(str(path), "rb") as handle:
+            if handle.getsampwidth() != 2 or handle.getframerate() <= 0:
+                return None
+            channels = max(1, handle.getnchannels())
+            peak = 0
+            remaining = handle.getnframes()
+            while remaining > 0:
+                chunk = handle.readframes(min(remaining, 24000 * channels))
+                if not chunk:
+                    break
+                samples = memoryview(chunk).cast("h")
+                # El pico entre todos los canales calibra el umbral relativo.
+                local_peak = max((abs(int(value)) for value in samples), default=0)
+                peak = max(peak, local_peak)
+                remaining -= len(chunk) // (2 * channels)
+    except (wave.Error, EOFError, OSError, ValueError):
+        return None
+    if peak <= 0:
+        return None
+    import math
+
+    return 20.0 * math.log10(peak / 32768.0)
+
+
+def _effective_trim_threshold_db(path: Path, silence_threshold_db: float) -> float:
+    """Calibra el umbral de recorte 50 dB bajo el pico (nunca mas agresivo).
+
+    Un umbral absoluto de -50 dBFS se come palabras finales debiles por
+    debajo de ese nivel; calibrarlo respecto al pico del archivo conserva
+    la voz debil cercana al pico y aun asi recorta el silencio casi digital
+    de los TTS (medido a -85..-95 dBFS).
+    """
+    peak_db = _peak_dbfs_wav(path)
+    if peak_db is None:
+        return silence_threshold_db
+    return max(-75.0, min(silence_threshold_db, peak_db - 50.0))
 
 
 def canonicalize_voice_sample(
@@ -176,7 +215,8 @@ def canonicalize_voice_sample(
     target = Path(dst_path).expanduser()
     filters = ["aresample=async=1:first_pts=0"]
     if trim_silence:
-        filters.append(_silence_trim_filter(silence_threshold_db))
+        effective_threshold = _effective_trim_threshold_db(source, silence_threshold_db)
+        filters.append(_silence_trim_filter(effective_threshold))
     audio_filter = ",".join(filters)
 
     with _atomic_wav_target(target) as temporary:
@@ -230,10 +270,11 @@ def trim_silence(
     if channels <= 0:
         raise ValueError("channels debe ser mayor que 0")
     target = Path(dst_path).expanduser()
+    effective_threshold = _effective_trim_threshold_db(source, silence_threshold_db)
     audio_filter = ",".join(
         [
             "aresample=async=1:first_pts=0",
-            _silence_trim_filter(silence_threshold_db),
+            _silence_trim_filter(effective_threshold),
         ]
     )
     with _atomic_wav_target(target) as temporary:

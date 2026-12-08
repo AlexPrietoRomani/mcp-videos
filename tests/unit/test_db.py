@@ -50,6 +50,9 @@ EXPECTED_COLUMNS = {
         "sample_wav_path",
         "config_json",
         "created_at",
+        "gender",
+        "accent",
+        "style_tags",
     ],
     "projects": [
         "id",
@@ -63,6 +66,7 @@ EXPECTED_COLUMNS = {
         "status",
         "created_at",
         "updated_at",
+        "brief_json",
     ],
     "dialogue_lines": [
         "id",
@@ -330,6 +334,7 @@ class TestMigrations:
             "0001_initial_schema.sql",
             "0002_add_edge_tts_engine.sql",
             "0003_provenance_and_scene_hash.sql",
+            "0004_voice_metadata_and_brief.sql",
         ]
 
     def test_fresh_manager_records_version(self, tmp_path: Path) -> None:
@@ -338,6 +343,7 @@ class TestMigrations:
             "0001_initial_schema.sql",
             "0002_add_edge_tts_engine.sql",
             "0003_provenance_and_scene_hash.sql",
+            "0004_voice_metadata_and_brief.sql",
         ]
         assert manager.apply_migrations() == []
 
