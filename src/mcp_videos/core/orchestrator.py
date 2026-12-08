@@ -17,6 +17,7 @@ from mcp_videos.core.models import (
     Scene,
     ValidationStatus,
     VoiceEngine,
+    VoiceGender,
     VoiceMode,
     validate_scenes_timeline_coverage,
 )
@@ -173,6 +174,9 @@ class ProjectOrchestrator:
         sample_wav_path: str | None = None,
         language: str | LanguageCode = LanguageCode.ES,
         config: Mapping[str, Any] | None = None,
+        gender: str | VoiceGender | None = None,
+        accent: str = "",
+        style_tags: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Register or update one preset or cloned voice in the catalog."""
 
@@ -192,6 +196,9 @@ class ProjectOrchestrator:
                 engine=engine,
                 language=language,
                 config=config,
+                gender=gender,
+                accent=accent,
+                style_tags=list(style_tags) if style_tags is not None else None,
             )
         else:
             voice = self.voice_registry.register_preset(
@@ -200,6 +207,9 @@ class ProjectOrchestrator:
                 engine=engine,
                 language=language,
                 config=config,
+                gender=gender,
+                accent=accent,
+                style_tags=list(style_tags) if style_tags is not None else None,
             )
         payload = _dump(voice)
         payload.update(
@@ -211,13 +221,22 @@ class ProjectOrchestrator:
         )
         return payload
 
-    def list_voices(self, language: str | LanguageCode | None = None) -> list[dict[str, Any]]:
-        """List registered voices, optionally filtered by language."""
+    def list_voices(
+        self,
+        language: str | LanguageCode | None = None,
+        *,
+        gender: str | VoiceGender | None = None,
+        accent: str | None = None,
+        mode: str | VoiceMode | None = None,
+    ) -> list[dict[str, Any]]:
+        """List registered voices, optionally filtered by language/gender/accent/mode."""
 
-        voices = self.voice_registry.list_voices()
-        if language is not None:
-            resolved = LanguageCode(language)
-            voices = [voice for voice in voices if voice.language is resolved]
+        voices = self.voice_registry.list_voices(
+            language,
+            gender=gender,
+            accent=accent,
+            mode=mode,
+        )
         payloads: list[dict[str, Any]] = []
         for voice in voices:
             payload = _dump(voice)

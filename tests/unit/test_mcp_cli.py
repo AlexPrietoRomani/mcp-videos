@@ -20,6 +20,7 @@ from mcp_videos.cli import SystemCheckResult
 EXPECTED_TOOLS = {
     "audit_project_visuals",
     "create_project",
+    "list_figure_catalog",
     "list_voices",
     "register_voice",
     "render_project_video",

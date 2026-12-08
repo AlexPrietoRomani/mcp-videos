@@ -54,6 +54,18 @@ class LanguageCode(StrEnum):
     EN = "en"
 
 
+class VoiceGender(StrEnum):
+    """Género vocal declarado de una voz para el casting automático (mig. 0004)."""
+
+    FEMALE = "female"
+    MALE = "male"
+    NEUTRAL = "neutral"
+
+
+# Literal equivalente a VoiceGender, útil para anotaciones sin depender del enum.
+VoiceGenderValue = Literal["female", "male", "neutral"]
+
+
 class ProjectStatus(StrEnum):
     """Lifecycle states of a video project."""
 
@@ -184,12 +196,50 @@ class VoiceProfile(DomainModel):
     engine: VoiceEngine
     mode: VoiceMode
     language: LanguageCode = LanguageCode.ES
+    gender: VoiceGender = VoiceGender.NEUTRAL
+    accent: str = ""
+    style_tags: list[str] = Field(default_factory=list)
     sample_wav_path: str | None = None
     config: dict[str, Any] = Field(
         default_factory=dict,
         validation_alias=AliasChoices("config", "config_json"),
     )
     created_at: datetime = Field(default_factory=_utc_now)
+
+    @field_validator("gender", mode="before")
+    @classmethod
+    def _coerce_gender(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().casefold()
+        return value
+
+    @field_validator("style_tags", mode="before")
+    @classmethod
+    def _parse_style_tags(cls, value: object) -> object:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            if text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("style_tags debe contener JSON válido") from exc
+                if not isinstance(parsed, list):
+                    raise ValueError("style_tags debe contener un array JSON")
+                return parsed
+            return [text]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return value
+
+    @property
+    def style_tags_json(self) -> str:
+        """Serializa las etiquetas de estilo con la representación de ``voices.style_tags``."""
+
+        return json.dumps(self.style_tags, ensure_ascii=False)
 
     @field_validator("config", mode="before")
     @classmethod
@@ -225,8 +275,32 @@ class Project(DomainModel):
     total_duration_ms: int = Field(default=0, ge=0)
     master_audio_path: str | None = None
     status: ProjectStatus = ProjectStatus.DRAFT
+    brief_json: str | None = None
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)
+
+    @field_validator("brief_json", mode="before")
+    @classmethod
+    def _serialize_brief_json(cls, value: object) -> object:
+        if value is None or isinstance(value, str):
+            return value
+        if isinstance(value, BaseModel):
+            return json.dumps(value.model_dump(mode="json"), ensure_ascii=False, sort_keys=True)
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, sort_keys=True)
+        return value
+
+    @property
+    def brief(self) -> dict[str, Any] | None:
+        """Devuelve el brief creativo parseado desde ``brief_json`` cuando existe."""
+
+        if self.brief_json is None:
+            return None
+        try:
+            parsed = json.loads(self.brief_json)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
 
 class DialogueLine(DomainModel):
@@ -567,6 +641,8 @@ __all__ = [
     "TimelineCoverageError",
     "ValidationStatus",
     "VoiceEngine",
+    "VoiceGender",
+    "VoiceGenderValue",
     "VoiceMode",
     "VoiceProfile",
     "WordSource",

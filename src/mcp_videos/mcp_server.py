@@ -10,6 +10,7 @@ except ModuleNotFoundError:  # pragma: no cover - mcp >= 2 renamed FastMCP to MC
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from mcp_videos.core.orchestrator import ProjectOrchestrator
+from mcp_videos.scenes.figure_catalog import list_figures as list_catalog_figures
 
 mcp = FastMCP("mcp-videos")
 
@@ -50,9 +51,19 @@ def register_voice(
     sample_wav_path: str | None = None,
     language: str = "es",
     config: dict[str, Any] | None = None,
+    gender: str | None = None,
+    accent: str | None = None,
+    style_tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Register a preset voice or clone one from a 3-30 second WAV sample."""
 
+    casting: dict[str, Any] = {}
+    if gender is not None:
+        casting["gender"] = gender
+    if accent is not None:
+        casting["accent"] = accent
+    if style_tags is not None:
+        casting["style_tags"] = style_tags
     try:
         return get_orchestrator().register_voice(
             voice_id,
@@ -62,17 +73,51 @@ def register_voice(
             sample_wav_path=sample_wav_path,
             language=language,
             config=config,
+            **casting,
         )
     except Exception as error:
         return _error_payload(error)
 
 
 @mcp.tool()
-def list_voices(language: str | None = None) -> list[dict[str, Any]]:
-    """List the available voices, optionally filtered by language (es/en)."""
+def list_voices(
+    language: str | None = None,
+    gender: str | None = None,
+    accent: str | None = None,
+    mode: str | None = None,
+) -> list[dict[str, Any]]:
+    """List voices, optionally filtered by language/gender/accent/mode (Fase 8)."""
+
+    filters: dict[str, Any] = {}
+    if gender is not None:
+        filters["gender"] = gender
+    if accent is not None:
+        filters["accent"] = accent
+    if mode is not None:
+        filters["mode"] = mode
+    try:
+        return get_orchestrator().list_voices(language, **filters)
+    except Exception as error:
+        return [_error_payload(error)]
+
+
+@mcp.tool()
+def list_figure_catalog(
+    category: str | None = None,
+    aspect_ratio: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """List the declarative catalog of creatable figures, including ``custom_figure``."""
 
     try:
-        return get_orchestrator().list_voices(language)
+        return [
+            spec.model_dump(mode="json")
+            for spec in list_catalog_figures(
+                category=category,
+                aspect_ratio=aspect_ratio,
+                search=search,
+            )
+        ]
     except Exception as error:
         return [_error_payload(error)]
 
@@ -218,6 +263,7 @@ __all__ = [
     "audit_project_visuals",
     "create_project",
     "get_orchestrator",
+    "list_figure_catalog",
     "list_voices",
     "main",
     "mcp",

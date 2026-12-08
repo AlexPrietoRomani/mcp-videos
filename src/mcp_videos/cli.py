@@ -13,6 +13,7 @@ import typer
 from mcp_videos import __version__
 from mcp_videos.config import AppSettings
 from mcp_videos.core.orchestrator import DEMO_PROJECT_ID, DEMO_TITLE, ProjectOrchestrator
+from mcp_videos.scenes.figure_catalog import list_figures
 
 CHROMIUM_BINARIES = (
     "chromium",
@@ -304,20 +305,56 @@ def doctor(
 @app.command()
 def voices(
     language: str | None = typer.Option(None, "--language", help="Filtra por idioma (es/en)."),
+    gender: str | None = typer.Option(
+        None, "--gender", help="Filtra por género vocal (female/male/neutral)."
+    ),
+    accent: str | None = typer.Option(
+        None, "--accent", help="Filtra por acento o variante regional (ej. es-MX)."
+    ),
+    mode: str | None = typer.Option(None, "--mode", help="Filtra por modo (preset/clone)."),
     as_json: bool = typer.Option(False, "--json", help="Emite la lista en formato JSON."),
 ) -> None:
-    """Lista el catalogo de voces registradas."""
+    """Lista el catalogo de voces registradas, con filtros de casting de la Fase 8."""
+    filters: dict[str, Any] = {}
+    if gender is not None:
+        filters["gender"] = gender
+    if accent is not None:
+        filters["accent"] = accent
+    if mode is not None:
+        filters["mode"] = mode
     try:
-        payload = get_orchestrator().list_voices(language)
+        payload = get_orchestrator().list_voices(language, **filters)
     except Exception as error:
         _abort(error)
         return
     human = [
         f"{voice.get('voice_id')}  [{voice.get('engine')}/{voice.get('mode')}]  "
-        f"{voice.get('name')}  ({voice.get('language')})"
+        f"{voice.get('name')}  ({voice.get('language')}/{voice.get('gender', 'neutral')}"
+        f"/{voice.get('accent', '')})"
         for voice in payload
     ]
     _emit(payload, as_json, human or ["No hay voces registradas."])
+
+
+@app.command()
+def figures(
+    category: str | None = typer.Option(
+        None, "--category", help="Filtra por categoría de figura (chart, diagram, custom...)."
+    ),
+    aspect_ratio: str | None = typer.Option(
+        None, "--aspect-ratio", help="Filtra por formato (9:16, 16:9, 1:1, 4:5)."
+    ),
+    search: str | None = typer.Option(None, "--search", help="Busca en id, nombre o descripción."),
+    as_json: bool = typer.Option(False, "--json", help="Emite el catálogo en formato JSON."),
+) -> None:
+    """Lista el catalogo declarativo de figuras creables, incluida `custom_figure`."""
+    catalog = list_figures(category=category, aspect_ratio=aspect_ratio, search=search)
+    payload = [spec.model_dump(mode="json") for spec in catalog]
+    human = [
+        f"{spec.figure_id}  [{spec.category.value}]  {spec.name} — {spec.description}"
+        for spec in catalog
+    ]
+    _emit(payload, as_json, human or ["No hay figuras en el catálogo."])
 
 
 @app.command("register-voice")
@@ -338,9 +375,23 @@ def register_voice(
     ] = None,
     language: str = typer.Option("es", "--language", help="Idioma de la voz."),
     config: str | None = typer.Option(None, "--config", help="Config del motor como JSON."),
+    gender: str | None = typer.Option(
+        None, "--gender", help="Género vocal para casting (female/male/neutral)."
+    ),
+    accent: str | None = typer.Option(None, "--accent", help="Acento o variante regional."),
+    style_tags: str | None = typer.Option(
+        None, "--style-tags", help="Etiquetas de estilo separadas por comas."
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
 ) -> None:
     """Registra una voz predefinida o clona una voz desde un archivo WAV."""
+    casting: dict[str, Any] = {}
+    if gender is not None:
+        casting["gender"] = gender
+    if accent is not None:
+        casting["accent"] = accent
+    if style_tags is not None:
+        casting["style_tags"] = [tag.strip() for tag in style_tags.split(",") if tag.strip()]
     try:
         payload = get_orchestrator().register_voice(
             voice_id,
@@ -350,6 +401,7 @@ def register_voice(
             sample_wav_path=str(sample) if sample is not None else None,
             language=language,
             config=_parse_config(config),
+            **casting,
         )
     except Exception as error:
         _abort(error)

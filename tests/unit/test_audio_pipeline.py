@@ -23,7 +23,11 @@ from mcp_videos.audio.dialogue_synth import (
     DialogueTurnInput,
 )
 from mcp_videos.audio.ffmpeg_utils import AudioProcessingError, get_wav_duration_ms
-from mcp_videos.audio.voice_registry import VoiceRegistryError, VoiceRegistryService
+from mcp_videos.audio.voice_registry import (
+    DEFAULT_SEED_VOICES,
+    VoiceRegistryError,
+    VoiceRegistryService,
+)
 from mcp_videos.config import AppSettings
 from mcp_videos.core.models import DialogueLine, Project, ProjectStatus
 from mcp_videos.core.workspace import WorkspaceManager
@@ -229,13 +233,14 @@ class TestVoiceRegistry:
         seeded = registry.seed_defaults()
 
         assert {voice.language.value for voice in seeded} >= {"es", "en"}
-        assert len(seeded) == 4
-        assert len(VoiceRepository(db).list_all()) == 4
+        # Fase 8 (SF8.1): semillas Kokoro originales + voces Edge-TTS multivoz.
+        assert len(seeded) == len(DEFAULT_SEED_VOICES) > 4
+        assert len(VoiceRepository(db).list_all()) == len(DEFAULT_SEED_VOICES)
         assert all(voice.mode.value == "preset" for voice in seeded)
 
         again = registry.seed_default_voices()
         assert [voice.id for voice in again] == [voice.id for voice in seeded]
-        assert len(VoiceRepository(db).list_all()) == 4
+        assert len(VoiceRepository(db).list_all()) == len(DEFAULT_SEED_VOICES)
 
 
 class TestDialogueSynthesizer:
