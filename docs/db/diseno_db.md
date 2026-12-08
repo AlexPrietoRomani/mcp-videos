@@ -63,6 +63,8 @@ erDiagram
         INTEGER start_ms ">= 0"
         INTEGER end_ms "> start_ms"
         TEXT audio_path "ruta relativa a line_XX.wav"
+        TEXT engine_actual "motor real usado tras fallback (mig. 0003)"
+        TEXT fallback_reason "NULL o motivo del fallback (mig. 0003)"
     }
     word_timestamps {
         INTEGER id PK "autoincremental"
@@ -72,6 +74,7 @@ erDiagram
         INTEGER start_ms "tiempo absoluto en ms (>= 0)"
         INTEGER end_ms "tiempo absoluto en ms (> start_ms)"
         REAL confidence "0.0 a 1.0 (faster-whisper probability)"
+        TEXT source "provider | whisper | interpolated (mig. 0003)"
     }
     scenes {
         INTEGER id PK "autoincremental"
@@ -85,6 +88,7 @@ erDiagram
         TEXT validation_status "pending | valid | invalid"
         TEXT validation_errors_json "JSON array de errores DOM/JS"
         TEXT rendered_clip_path "NULL o ruta al MP4 parcial de la escena"
+        TEXT html_sha256 "SHA-256 del HTML validado (mig. 0003)"
         TEXT updated_at "datetime ISO-8601 UTC"
     }
     render_jobs {
@@ -181,6 +185,8 @@ erDiagram
 | `start_ms` | `INTEGER` | Milisegundos (`>= 0`) | `NOT NULL CHECK (start_ms >= 0)` | Inicio exacto en `dialogue_master.wav` |
 | `end_ms` | `INTEGER` | Milisegundos (`> start_ms`) | `NOT NULL CHECK (end_ms > start_ms)` | Fin exacto en `dialogue_master.wav` |
 | `audio_path` | `TEXT` | Ruta a `line_XX.wav` | `NOT NULL` | Segmento individual normalizado a `-16 LUFS` |
+| `engine_actual` | `TEXT` | Identificador de motor real | `NULL` permitido (migración `0003`) | Motor que realmente sintetizó la línea (puede diferir de `voices.engine` si hubo fallback) |
+| `fallback_reason` | `TEXT` | Texto libre | `NULL` salvo fallback (migración `0003`) | Motivo técnico registrado cuando se activa un motor de respaldo |
 
 #### Tabla `word_timestamps` — Alineación temporal palabra por palabra
 
@@ -193,6 +199,7 @@ erDiagram
 | `start_ms` | `INTEGER` | Milisegundos (`>= 0`) | `NOT NULL CHECK (start_ms >= 0)` | Tiempo absoluto desde el inicio del short |
 | `end_ms` | `INTEGER` | Milisegundos (`> start_ms`) | `NOT NULL CHECK (end_ms > start_ms)` | Fin de pronunciación de la palabra |
 | `confidence` | `REAL` | `0.0` a `1.0` | `NOT NULL DEFAULT 1.0 CHECK (confidence BETWEEN 0.0 AND 1.0)` | Probabilidad reportada por `faster-whisper` (o `0.5` si fue interpolada) |
+| `source` | `TEXT` | `'provider' \| 'whisper' \| 'interpolated'` | `NOT NULL DEFAULT 'interpolated' CHECK(...)` (migración `0003`) | Procedencia real del timestamp para distinguir ASR/proveedor de interpolación |
 
 #### Tabla `scenes` — Escenas HTML Motion Graphics
 
@@ -209,6 +216,7 @@ erDiagram
 | `validation_status` | `TEXT` | `'pending' \| 'valid' \| 'invalid'` | `NOT NULL DEFAULT 'pending' CHECK(...)` | Resultado del gate DOM/JS en Playwright |
 | `validation_errors_json` | `TEXT` | JSON array | `NOT NULL DEFAULT '[]'` | Errores JS/consola capturados si `invalid` |
 | `rendered_clip_path` | `TEXT` | Ruta opcional a `.mp4` parcial | `NULL` si aún no se renderizó la escena | Permite caché de render por escena |
+| `html_sha256` | `TEXT` | Hash SHA-256 hexadecimal | `NULL` hasta validar (migración `0003`) | Huella del HTML validado atómicamente para trazabilidad y rollback |
 | `updated_at` | `TEXT` | ISO-8601 UTC | `NOT NULL` | Timestamp de última edición del `.html` |
 
 #### Tabla `render_jobs` — Historial y estado de trabajos de renderizado
