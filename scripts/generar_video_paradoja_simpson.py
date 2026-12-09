@@ -2,8 +2,12 @@
 # ruff: noqa: E501
 """Genera el Short de la Paradoja de Simpson de principio a fin vía MCP.
 
-El script registra dos voces Edge-TTS, sintetiza cuatro turnos cortos,
-construye las escenas Motion Graphics SVG con manifiesto ``SceneManifest``
+El script consulta el catálogo de figuras, crea el proyecto, configura el
+brief creativo (``configure_video_brief``), prepara y aprueba el guion
+cristalino de 5 beats con la puerta SF9.2 (``prepare_and_review_script`` +
+``approve_script``: claridad aprobada, score >= 90 y cero jerga) y sintetiza
+cinco turnos cortos con las voces resueltas dinámicamente en
+``resolved_cast`` (sin ninguna voz hardcodeada), construye las escenas Motion Graphics SVG con manifiesto ``SceneManifest``
 declarativo (cada porcentaje visible es un ``[data-claim]`` vacío hasta que
 llega su palabra ancla real de la voz), valida pacing <= 9 s, renderiza a
 30 FPS con JPEG x 2 workers y subtítulos ASS únicos quemados (sin chips de
@@ -20,6 +24,7 @@ import json
 import math
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -33,8 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ID = "paradoja-simpson"
 PROJECT_TITLE = "La Paradoja de Simpson: ¿Ganar en todo y perder el total?"
 PROJECT_TOPIC = (
-    "Un tratamiento gana en casos leves y en casos graves, pero pierde al "
-    "mezclar todo: la gravedad era la variable oculta."
+    "Un tratamiento gana en casos fáciles y en casos difíciles, pero pierde "
+    "al mezclar todo: importa cuántos casos de cada tipo recibe cada uno."
 )
 RENDER_DIR = ROOT / "projects" / PROJECT_ID / "renders"
 FINAL_MP4 = RENDER_DIR / f"{PROJECT_ID}_final.mp4"
@@ -42,125 +47,275 @@ CAPTURE_DIR = RENDER_DIR / "captures"
 FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
 
-VOICE_HOST = "host-es"
-VOICE_EXPERT = "experto-es"
-TURN_PAUSES_MS = (140, 160, 140, 180)
+TURN_PAUSES_MS = (140, 160, 140, 160, 180)
+REQUIRED_FIGURE_IDS = ("bar_comparison", "split_comparison")
+BEAT_ROLES = ("hook", "setup", "twist", "why", "takeaway")
 RENDER_IMAGE_FORMAT = "jpeg"
 RENDER_JPEG_QUALITY = 92
 RENDER_PARALLEL_WORKERS = 2
 RENDER_FPS = 30
 TRACK_WIDTH_PX = 600
 
-DIALOGUE: tuple[dict[str, Any], ...] = (
+# Guion cristalino SF9.2 (T9.2.2): 5 beats que se entienden a la primera,
+# cero jerga, el porqué explicado con los tamaños de grupo 80 vs 20 y el
+# cierre visual «Compara siempre grupos iguales». Los textos son exactos.
+DIALOGUE_TEMPLATE: tuple[dict[str, Any], ...] = (
     {
-        "voice_id": VOICE_HOST,
         "speaker_label": "Host",
         "text_content": (
-            "¿Puede un tratamiento ganar en todos los grupos y aun así perder en el "
-            "total? Eso es la Paradoja de Simpson."
+            "Imagina dos medicinas: la medicina A cura mejor los casos fáciles "
+            "y también los difíciles... pero en el total pierde. ¿Cómo es posible?"
         ),
         "pause_after_ms": TURN_PAUSES_MS[0],
     },
     {
-        "voice_id": VOICE_EXPERT,
         "speaker_label": "Experto",
         "text_content": (
-            "Mira los casos leves: el Tratamiento A cura al noventa por ciento y el B "
-            "solo al ochenta por ciento. Aquí gana A."
+            "Mira los casos fáciles: la medicina A cura nueve de cada diez "
+            "pacientes, mientras la B cura ocho de cada diez. Gana A."
         ),
         "pause_after_ms": TURN_PAUSES_MS[1],
     },
     {
-        "voice_id": VOICE_HOST,
         "speaker_label": "Host",
         "text_content": (
-            "Y en casos graves pasa lo mismo: A cura al cincuenta por ciento y B "
-            "apenas al cuarenta por ciento. Gana A otra vez."
+            "Y en casos difíciles también gana A: salva cinco de cada diez, "
+            "frente a cuatro de cada diez con B. Entonces, ¿por qué pierde al "
+            "juntar todo?"
         ),
         "pause_after_ms": TURN_PAUSES_MS[2],
     },
     {
-        "voice_id": VOICE_EXPERT,
         "speaker_label": "Experto",
         "text_content": (
-            "Pero al mezclar todo, B sube al setenta y dos por ciento y A cae al "
-            "cincuenta y ocho. La gravedad era la variable oculta: estratifica siempre."
+            "Aquí está el truco: a la medicina A le dieron ochenta casos "
+            "difíciles y veinte fáciles; a la B al revés, ochenta fáciles y "
+            "veinte difíciles."
         ),
         "pause_after_ms": TURN_PAUSES_MS[3],
     },
-)
-
-VOICES: tuple[dict[str, Any], ...] = (
     {
-        "voice_id": VOICE_HOST,
-        "name": "Host Español",
-        "engine": "edge_tts",
-        "mode": "preset",
-        "language": "es",
-        "config": {
-            "voice_code": "es-ES-ElviraNeural",
-            "rate": "+18%",
-            "pitch": "+2Hz",
-        },
-    },
-    {
-        "voice_id": VOICE_EXPERT,
-        "name": "Experto Español",
-        "engine": "edge_tts",
-        "mode": "preset",
-        "language": "es",
-        "config": {
-            "voice_code": "es-ES-AlvaroNeural",
-            "rate": "+15%",
-            "pitch": "-2Hz",
-        },
+        "speaker_label": "Host",
+        "text_content": (
+            "Por eso al mezclar todos en una sola bolsa, B parece ganar con "
+            "setenta y dos por ciento frente a cincuenta y ocho de A. Nunca "
+            "compares promedios mezclando grupos desiguales."
+        ),
+        "pause_after_ms": TURN_PAUSES_MS[4],
     },
 )
 
-# Conteos enteros exactos detrás de cada porcentaje hablado. La composición
-# está invertida por brazo (A concentra casos graves; B, casos leves), y de
-# ahí nace el 58 % frente al 72 % del total sin redondeos.
+BEAT_VISUALS = (
+    "Dos medicinas frente a frente: A mejor en cada grupo y aun así perdiendo.",
+    "Barras en casos fáciles: A nueve de cada diez, B ocho de cada diez.",
+    "Barras en casos difíciles: A cinco de cada diez, B cuatro de cada diez.",
+    "Bloques proporcionales: A con 80 difíciles y 20 fáciles; B al revés.",
+    "Total mezclado: B 72 % frente a A 58 %. Compara siempre grupos iguales.",
+)
+BEAT_TAKEAWAYS = (
+    "La pregunta que rompe la intuición.",
+    "En fáciles, A va por delante.",
+    "En difíciles, A también va por delante.",
+    "El tamaño de cada grupo explica el giro.",
+    "Compara siempre grupos iguales.",
+)
+BEAT_FIGURES = ("bar_comparison", "bar_comparison", "bar_comparison", "split_comparison", "bar_comparison")
+
+
+def build_script_beats() -> list[dict[str, Any]]:
+    """Construye los 5 beats estructurados para ``prepare_and_review_script``."""
+    return [
+        {
+            "beat_index": index,
+            "role": BEAT_ROLES[index],
+            "speaker_role": str(turn["speaker_label"]),
+            "spoken_text": str(turn["text_content"]),
+            "visual_summary": BEAT_VISUALS[index],
+            "viewer_takeaway": BEAT_TAKEAWAYS[index],
+            "figure_id": BEAT_FIGURES[index],
+        }
+        for index, turn in enumerate(DIALOGUE_TEMPLATE)
+    ]
+
+def build_dialogue_lines(
+    voice_host: str, voice_expert: str
+) -> list[dict[str, Any]]:
+    """Construye las líneas a sintetizar con las voces de ``resolved_cast``.
+
+    Los turnos Host (0, 2 y 4) usan la voz femenina resuelta y los del Experto
+    (1 y 3) la masculina; ninguna voz está hardcodeada en este script.
+    """
+    voices = (voice_host, voice_expert, voice_host, voice_expert, voice_host)
+    lines: list[dict[str, Any]] = []
+    for template, voice_id in zip(DIALOGUE_TEMPLATE, voices, strict=True):
+        line = dict(template)
+        line["voice_id"] = voice_id
+        lines.append(line)
+    return lines
+
+
+def _whisper_stats_from_payload(words: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Calcula total/whisper/% desde el campo ``source`` del payload."""
+    total = len(words)
+    whisper = sum(1 for word in words if word.get("source") == "whisper")
+    pct = (100.0 * whisper / total) if total else 0.0
+    return {"total": total, "whisper": whisper, "pct": round(pct, 2), "origin": "payload"}
+
+
+def _whisper_stats_from_sqlite() -> dict[str, Any] | None:
+    """Consulta ``word_timestamps`` unida a ``dialogue_lines`` (solo lectura)."""
+    _ensure_root_on_path()
+    from mcp_videos.config import AppSettings
+
+    db_path = AppSettings().mcp_videos_db_path
+    if not db_path.is_absolute():
+        candidate = ROOT / db_path
+        db_path = candidate if candidate.exists() else db_path
+    if not db_path.is_file():
+        print(
+            f"Aviso: SQLite no encontrada en {db_path}; "
+            "solo se reporta el % whisper del payload."
+        )
+        return None
+    connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        total, whisper = connection.execute(
+            """
+            SELECT COUNT(*), COALESCE(SUM(CASE WHEN wt.source = 'whisper' THEN 1 ELSE 0 END), 0)
+            FROM word_timestamps wt
+            JOIN dialogue_lines dl ON dl.id = wt.line_id
+            WHERE dl.project_id = ?
+            """,
+            (PROJECT_ID,),
+        ).fetchone()
+    finally:
+        connection.close()
+    pct = (100.0 * int(whisper) / int(total)) if total else 0.0
+    print(
+        f"Whisper en SQLite ({db_path}, word_timestamps JOIN dialogue_lines "
+        f"WHERE project_id={PROJECT_ID!r}): total={total}, whisper={whisper}, "
+        f"{pct:.2f} % source=='whisper'"
+    )
+    return {
+        "total": int(total),
+        "whisper": int(whisper),
+        "pct": round(pct, 2),
+        "origin": "sqlite",
+        "db_path": str(db_path),
+    }
+
+
+def _normalize_transcript(text: str) -> str:
+    """Normaliza minúsculas/puntuación/espacios para comparar el cierre."""
+    lowered = text.casefold()
+    without_punctuation = re.sub(r"[^\w\s]", " ", lowered, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", without_punctuation).strip()
+
+
+def _transcribe_final_video(path: Path) -> str:
+    """Transcribe el MP4 final con faster-whisper y verifica el cierre hablado.
+
+    Exige que el texto normalizado termine en ``grupos desiguales`` (el
+    guion hablado termina en «…mezclando grupos desiguales.»).
+    """
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel("small", device="cpu", compute_type="int8")
+    # El MP4 se decodifica a PCM mono 16 kHz vía pipe de ffmpeg (sin archivos
+    # temporales): PyAV/faster-whisper puede fallar al abrir contenedores
+    # en algunos entornos, y el arreglo ya decodificado evita esa ruta.
+    completed = subprocess.run(
+        [
+            FFMPEG,
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
+            "-",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0 or not completed.stdout:
+        raise MCPPipelineError(
+            "ffmpeg no pudo decodificar el audio del MP4 final: "
+            f"{completed.stderr.decode(errors='replace').strip()}"
+        )
+    audio = np.frombuffer(completed.stdout, dtype=np.float32)
+    segments, _info = model.transcribe(audio, language="es", word_timestamps=True)
+    transcript = " ".join(segment.text.strip() for segment in segments).strip()
+    transcript = re.sub(r"\s+", " ", transcript)
+    print(f"Transcripción final del MP4: {transcript!r}")
+    if not _normalize_transcript(transcript).endswith("grupos desiguales"):
+        raise MCPPipelineError(
+            "la transcripción final no termina en 'grupos desiguales': "
+            f"{transcript!r}"
+        )
+    print("Transcripción final: termina en 'grupos desiguales.' (verificado)")
+    return transcript
+
+
+# Conteos enteros exactos (escala de 100 pacientes por medicina) detrás de
+# cada afirmación hablada. A recibe 80 casos difíciles y 20 fáciles; B, al
+# revés (80 fáciles y 20 difíciles). De ahí nacen el 58 % frente al 72 % del
+# total sin redondeos: A cura 18 de 20 fáciles y 40 de 80 difíciles (58/100);
+# B cura 64 de 80 fáciles y 8 de 20 difíciles (72/100).
 EXACT_COUNTS: dict[str, dict[str, tuple[int, int]]] = {
-    "leves": {"A": (9, 10), "B": (32, 40)},
-    "graves": {"A": (20, 40), "B": (4, 10)},
-    "total": {"A": (29, 50), "B": (36, 50)},
+    "faciles": {"A": (18, 20), "B": (64, 80)},
+    "dificiles": {"A": (40, 80), "B": (8, 20)},
+    "total": {"A": (58, 100), "B": (72, 100)},
 }
 EXACT_PERCENTAGES: dict[str, dict[str, int]] = {
-    "leves": {"A": 90, "B": 80},
-    "graves": {"A": 50, "B": 40},
+    "faciles": {"A": 90, "B": 80},
+    "dificiles": {"A": 50, "B": 40},
     "total": {"A": 58, "B": 72},
 }
 
+# Claims por escena: toda cifra visible deriva del texto hablado de esa
+# escena («nueve de cada diez» -> 9 y 10; «ochenta» -> 80; etc.).
 SCENE_MANIFEST_CLAIMS: tuple[dict[str, str], ...] = (
     {},
-    {"a_pct": "90%", "b_pct": "80%"},
-    {"a_pct": "50%", "b_pct": "40%"},
-    {"b_total": "72%", "a_total": "58%"},
+    {"a_easy": "9 de 10", "b_easy": "8 de 10"},
+    {"a_hard": "5 de 10", "b_hard": "4 de 10"},
+    {"a_graves": "80", "a_leves": "20", "b_leves": "80", "b_graves": "20"},
+    {"b_total": "72 %", "a_total": "58 %"},
 )
 SCENE_MANIFEST_STEPS: tuple[tuple[dict[str, Any], ...], ...] = (
     (
-        {"until_word": "ganar", "show": {"gana_grupos": "GANA EN CADA GRUPO"}},
-        {"until_word": "perder", "show": {"pierde_total": "PIERDE EN EL TOTAL"}},
-        {"until_word": "Paradoja", "show": {"nombre": "PARADOJA DE SIMPSON"}},
+        {"until_word": "fáciles", "show": {"faciles": "GANA EN FÁCILES"}},
+        {"until_word": "difíciles", "show": {"dificiles": "GANA EN DIFÍCILES"}},
+        {"until_word": "pierde", "show": {"giro": "PERO PIERDE EN EL TOTAL"}},
+        {"until_word": "posible", "show": {"pregunta": "¿CÓMO ES POSIBLE?"}},
     ),
     (
-        {"until_word": "noventa", "show": {"a_pct": "90%"}},
-        {"until_word": "ochenta", "show": {"b_pct": "80%"}},
-        {"until_word": "gana", "show": {"veredicto": "A GANA EN LEVES"}},
+        {"until_word": "nueve", "show": {"a_easy": "9 de 10"}},
+        {"until_word": "ocho", "show": {"b_easy": "8 de 10"}},
+        {"until_word": "Gana", "show": {"veredicto": "A GANA EN FÁCILES"}},
     ),
     (
-        {"until_word": "cincuenta", "show": {"a_pct": "50%"}},
-        {"until_word": "cuarenta", "show": {"b_pct": "40%"}},
-        {"until_word": "Gana", "show": {"veredicto": "A GANA EN GRAVES"}},
+        {"until_word": "cinco", "show": {"a_hard": "5 de 10"}},
+        {"until_word": "cuatro", "show": {"b_hard": "4 de 10"}},
+        {"until_word": "pierde", "show": {"veredicto": "¿POR QUÉ PIERDE?"}},
     ),
     (
-        {"until_word": "setenta", "show": {"b_total": "72%"}},
-        {"until_word": "cincuenta", "show": {"a_total": "58%"}},
-        {
-            "until_word": "gravedad",
-            "show": {"llamada": "LA GRAVEDAD ERA LA VARIABLE OCULTA"},
-        },
-        {"until_word": "estratifica", "show": {"cierre": "ESTRATIFICA SIEMPRE"}},
+        {"until_word": "truco", "show": {"titulo": "EL TRUCO"}},
+        {"until_word": "ochenta", "show": {"a_graves": "80", "a_leves": "20"}},
+        {"until_word": "revés", "show": {"b_titulo": "LA B, AL REVÉS"}},
+        {"until_word": "ochenta", "show": {"b_leves": "80", "b_graves": "20"}},
+    ),
+    (
+        {"until_word": "bolsa", "show": {"llamada": "B PARECE GANAR"}},
+        {"until_word": "setenta", "show": {"b_total": "72 %"}},
+        {"until_word": "cincuenta", "show": {"a_total": "58 %"}},
+        {"until_word": "compares", "show": {"cierre": "COMPARA SIEMPRE GRUPOS IGUALES"}},
     ),
 )
 
@@ -184,14 +339,14 @@ def assert_exact_math() -> None:
                     f"fracción inexacta en {stratum}/{arm}: {cured}/{total} != {expected}"
                 )
     for arm in ("A", "B"):
-        cured = sum(EXACT_COUNTS[name][arm][0] for name in ("leves", "graves"))
-        total = sum(EXACT_COUNTS[name][arm][1] for name in ("leves", "graves"))
+        cured = sum(EXACT_COUNTS[name][arm][0] for name in ("faciles", "dificiles"))
+        total = sum(EXACT_COUNTS[name][arm][1] for name in ("faciles", "dificiles"))
         if Fraction(cured, total) != Fraction(EXACT_PERCENTAGES["total"][arm], 100):
             raise RuntimeError(f"el total de {arm} no cuadra: {cured}/{total}")
 
 
 def build_scene_manifests(
-    dialogue: Sequence[Mapping[str, Any]] = DIALOGUE,
+    dialogue: Sequence[Mapping[str, Any]] = DIALOGUE_TEMPLATE,
 ) -> list[Any]:
     """Construye los ``SceneManifest`` desde el mismo guion que se sintetiza."""
     _ensure_root_on_path()
@@ -231,6 +386,7 @@ def validate_simpson_contract(
     if not report.valid:
         messages = "; ".join(issue.message for issue in report.errors)
         raise MCPPipelineError(f"pacing invalido: {messages}")
+    return report
 
 
 class MCPPipelineError(RuntimeError):
@@ -266,8 +422,8 @@ def _scene_boundaries(
     lines: Sequence[Mapping[str, Any]], total_duration_ms: int
 ) -> list[tuple[int, int]]:
     """Deriva las fronteras de escena desde los inicios reales de línea."""
-    if len(lines) != 4:
-        raise MCPPipelineError(f"se esperaban 4 líneas de diálogo, llegaron {len(lines)}")
+    if len(lines) != 5:
+        raise MCPPipelineError(f"se esperaban 5 líneas de diálogo, llegaron {len(lines)}")
     starts = [0]
     for line in lines[1:]:
         starts.append(int(line["start_ms"]))
@@ -571,8 +727,8 @@ def _bar_row(
     value_text = ""
     if show_value:
         value_text = (
-            f'  <text data-claim="{claim_key}" x="775" y="{bar_y + 54}" '
-            f'class="svg-pct" fill="{color}"></text>\n'
+            f'  <text data-claim="{claim_key}" x="880" y="{bar_y + 54}" '
+            f'text-anchor="end" class="svg-pct" fill="{color}"></text>\n'
         )
     return (
         f'  <text x="150" y="{bar_y - 18}" class="svg-label" fill="{color}">{html.escape(label)}</text>\n'
@@ -589,31 +745,49 @@ def _pct_width(claim_value: str) -> int:
     return int(round(TRACK_WIDTH_PX * int(claim_value.rstrip("%")) / 100))
 
 
+_BARS_CONFIG: dict[int, dict[str, Any]] = {
+    1: {
+        "heading": "CASOS FÁCILES",
+        "rows": (
+            ("a_easy", "MEDICINA A", 250, COLOR_A, 540),
+            ("b_easy", "MEDICINA B", 470, COLOR_B, 480),
+        ),
+        "extras": "veredicto",
+    },
+    2: {
+        "heading": "CASOS DIFÍCILES",
+        "rows": (
+            ("a_hard", "MEDICINA A", 250, COLOR_A, 300),
+            ("b_hard", "MEDICINA B", 470, COLOR_B, 240),
+        ),
+        "extras": "veredicto",
+    },
+    4: {
+        "heading": "EL TOTAL MEZCLADO",
+        "rows": (
+            ("b_total", "MEDICINA B", 250, COLOR_B, 432),
+            ("a_total", "MEDICINA A", 470, COLOR_A, 348),
+        ),
+        "extras": "cierre",
+    },
+}
+
+
 def _bars_body(scene_index: int) -> str:
-    """Construye el SVG de barras de los estratos o del total mezclado."""
-    claims = SCENE_MANIFEST_CLAIMS[scene_index]
-    if scene_index == 3:
-        rows = (
-            ("b_total", "TRATAMIENTO B", 250, COLOR_B),
-            ("a_total", "TRATAMIENTO A", 470, COLOR_A),
-        )
+    """Construye el SVG de barras de una escena (fáciles, difíciles o total)."""
+    config = _BARS_CONFIG[scene_index]
+    if config["extras"] == "cierre":
         extras = (
             '  <text data-claim="llamada" x="450" y="700" text-anchor="middle" '
             'class="svg-mid" fill="#f5c842"></text>\n'
-            '  <text data-claim="cierre" x="450" y="812" text-anchor="middle" '
-            'class="svg-big" fill="#fb7185"></text>\n'
+            '  <text data-claim="cierre" x="450" y="830" text-anchor="middle" '
+            'class="svg-mid" fill="#fb7185"></text>\n'
         )
-        heading = "MEZCLA TOTAL"
     else:
-        rows = (
-            ("a_pct", "TRATAMIENTO A", 250, COLOR_A),
-            ("b_pct", "TRATAMIENTO B", 470, COLOR_B),
-        )
-        heading = "CASOS LEVES" if scene_index == 1 else "CASOS GRAVES"
         extras = (
             '  <line x1="110" y1="640" x2="790" y2="640" '
             'stroke="rgba(148,163,184,.25)" stroke-width="2"/>\n'
-            f'  <text data-claim="veredicto" x="450" y="745" text-anchor="middle" '
+            '  <text data-claim="veredicto" x="450" y="760" text-anchor="middle" '
             f'class="svg-big" fill="{COLOR_A}"></text>\n'
         )
     body_rows = "".join(
@@ -622,14 +796,14 @@ def _bars_body(scene_index: int) -> str:
             label=label,
             bar_y=bar_y,
             color=color,
-            target_width=_pct_width(claims[key]),
+            target_width=width,
         )
-        for key, label, bar_y, color in rows
+        for key, label, bar_y, color, width in config["rows"]
     )
     return (
-        '<svg viewBox="0 0 900 1080" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Barras de curación por tratamiento">\n'
+        '<svg viewBox="0 0 900 1080" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Barras de curación por medicina">\n'
         f"{_progress_svg()}"
-        f'  <text x="450" y="190" text-anchor="middle" class="svg-label">{heading}</text>\n'
+        f'  <text x="450" y="190" text-anchor="middle" class="svg-label">{config["heading"]}</text>\n'
         f"{body_rows}"
         f"{extras}"
         "</svg>\n"
@@ -637,49 +811,84 @@ def _bars_body(scene_index: int) -> str:
 
 
 def _scene_0_body() -> str:
-    """Construye el SVG teaser: victoria por grupo frente a derrota total."""
-    group_rows = "".join(
-        _bar_row(
-            claim_key="gana_grupos",
-            label=label,
-            bar_y=bar_y,
-            color=color,
-            target_width=520,
-            show_value=False,
-        )
-        for label, bar_y, color in (
-            ("TRATAMIENTO A", 235, COLOR_A),
-            ("TRATAMIENTO B", 385, COLOR_B),
-        )
-    )
-    total_rows = "".join(
-        _bar_row(
-            claim_key="pierde_total",
-            label=label,
-            bar_y=bar_y,
-            color=color,
-            target_width=target,
-            show_value=False,
-        )
-        for label, bar_y, color, target in (
-            ("TRATAMIENTO A", 675, COLOR_A, 300),
-            ("TRATAMIENTO B", 815, COLOR_B, 432),
-        )
-    )
+    """Construye el SVG del hook: A gana en cada grupo pero pierde el total."""
     return (
-        '<svg viewBox="0 0 900 1080" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Ganar por grupo y perder en el total">\n'
+        '<svg viewBox="0 0 900 1080" preserveAspectRatio="xMidYMin meet" role="img" aria-label="Ganar en cada grupo y aun así perder en el total">\n'
         f"{_progress_svg()}"
-        '  <text x="450" y="185" text-anchor="middle" class="svg-label">POR GRUPO</text>\n'
-        f"{group_rows}"
-        '  <text data-claim="gana_grupos" x="450" y="525" text-anchor="middle" '
+        '  <text x="450" y="185" text-anchor="middle" class="svg-label">IMAGINA DOS MEDICINAS</text>\n'
+        '  <rect x="100" y="270" width="700" height="130" rx="28" fill="#34d399" fill-opacity=".16"/>\n'
+        '  <rect x="100" y="420" width="700" height="130" rx="28" fill="#34d399" fill-opacity=".13"/>\n'
+        '  <rect x="100" y="615" width="700" height="120" rx="28" fill="#fb7185" fill-opacity=".16"/>\n'
+        '  <rect x="100" y="780" width="700" height="130" rx="28" fill="#f5c842" fill-opacity=".14"/>\n'
+        '  <text data-claim="faciles" x="450" y="360" text-anchor="middle" '
         f'class="svg-big" fill="{COLOR_A}"></text>\n'
-        '  <line x1="110" y1="575" x2="790" y2="575" stroke="rgba(148,163,184,.25)" stroke-width="2"/>\n'
-        '  <text x="450" y="625" text-anchor="middle" class="svg-label">TOTAL</text>\n'
-        f"{total_rows}"
-        '  <text data-claim="pierde_total" x="450" y="935" text-anchor="middle" '
+        '  <text data-claim="dificiles" x="450" y="500" text-anchor="middle" '
+        f'class="svg-big" fill="{COLOR_A}"></text>\n'
+        '  <line x1="110" y1="570" x2="790" y2="570" stroke="rgba(148,163,184,.25)" stroke-width="2"/>\n'
+        '  <text data-claim="giro" x="450" y="700" text-anchor="middle" '
         'class="svg-mid" fill="#fb7185"></text>\n'
-        '  <text data-claim="nombre" x="450" y="1010" text-anchor="middle" '
+        '  <text data-claim="pregunta" x="450" y="860" text-anchor="middle" '
         'class="svg-big" fill="#f5c842"></text>\n'
+        "</svg>\n"
+    )
+
+
+def _composition_block(
+    *,
+    claim_key: str,
+    x: int,
+    y: int,
+    width: int,
+    color: str,
+    caption: str,
+) -> str:
+    """Un bloque proporcional (80/20) con su cifra anclada a la palabra clave."""
+    center_x = x + width // 2
+    return (
+        f'  <rect x="{x}" y="{y}" width="{width}" height="92" rx="20" '
+        'fill="rgba(148,163,184,.08)" stroke="rgba(148,163,184,.25)" stroke-width="2"/>\n'
+        f'  <rect data-bar-key="{claim_key}" data-target-width="{width}" '
+        f'x="{x}" y="{y}" width="0" height="92" rx="20" fill="{color}"/>\n'
+        f'  <text data-claim="{claim_key}" x="{center_x}" y="{y + 58}" '
+        'text-anchor="middle" class="svg-pct" fill="#ffffff"></text>\n'
+        f'  <text x="{center_x}" y="{y + 122}" text-anchor="middle" '
+        f'class="svg-label">{caption}</text>\n'
+    )
+
+
+def _scene_3_body() -> str:
+    """SVG del porqué visual: bloques 80+20 invertidos entre A y B."""
+    color_grave = "#fb7185"
+    color_leve = COLOR_A
+    return (
+        '<svg viewBox="0 0 900 1080" preserveAspectRatio="xMidYMin meet" role="img" aria-label="A recibió ochenta casos difíciles y veinte fáciles; B al revés">\n'
+        f"{_progress_svg()}"
+        '  <text data-claim="titulo" x="450" y="175" text-anchor="middle" '
+        'class="svg-big" fill="#f5c842"></text>\n'
+        f'  <text x="150" y="235" class="svg-label" fill="{COLOR_A}">MEDICINA A</text>\n'
+        + _composition_block(
+            claim_key="a_graves", x=150, y=255, width=480, color=color_grave,
+            caption="CASOS DIFÍCILES",
+        )
+        + _composition_block(
+            claim_key="a_leves", x=630, y=255, width=120, color=color_leve,
+            caption="FÁCILES",
+        )
+        + '  <text data-claim="b_titulo" x="450" y="480" text-anchor="middle" '
+        f'class="svg-mid" fill="{COLOR_B}"></text>\n'
+        f'  <text x="150" y="545" class="svg-label" fill="{COLOR_B}">MEDICINA B</text>\n'
+        + _composition_block(
+            claim_key="b_leves", x=150, y=565, width=480, color=color_leve,
+            caption="CASOS FÁCILES",
+        )
+        + _composition_block(
+            claim_key="b_graves", x=630, y=565, width=120, color=color_grave,
+            caption="DIFÍCILES",
+        )
+        + '  <text x="450" y="800" text-anchor="middle" class="svg-mid" fill="#c7d3e3">'
+        "A recibió casi todo el trabajo difícil</text>\n"
+        '  <text x="450" y="865" text-anchor="middle" class="svg-mid" fill="#c7d3e3">'
+        "B recibió casi todo el trabajo fácil</text>\n"
         "</svg>\n"
     )
 
@@ -688,41 +897,50 @@ SCENE_BODIES = (
     _scene_0_body,
     lambda: _bars_body(1),
     lambda: _bars_body(2),
-    lambda: _bars_body(3),
+    _scene_3_body,
+    lambda: _bars_body(4),
 )
 
 SCENE_META = (
     {
-        "title": '¿Ganar en todo<br><span class="accent">y perder el total?</span>',
+        "title": 'Dos medicinas:<br><span class="accent">¿y pierde la mejor?</span>',
         "eyebrow": "La pregunta",
-        "subtitle": "La pregunta que rompe la intuición estadística.",
+        "subtitle": "Gana en cada grupo… ¿y pierde en el total?",
         "accent": "#f5c842",
         "accent_glow": "rgba(245,200,66,.18)",
-        "prompt": "Tratamiento que gana por grupo y pierde en el total.",
+        "prompt": "Medicina A mejor en fáciles y en difíciles, pero perdiendo el total.",
     },
     {
-        "title": 'En casos leves,<br><span class="accent">A va por delante.</span>',
-        "eyebrow": "Casos leves",
-        "subtitle": "Misma ventaja dentro del estrato leve.",
+        "title": 'En casos fáciles,<br><span class="accent">A va por delante.</span>',
+        "eyebrow": "Casos fáciles",
+        "subtitle": "Nueve de cada diez pacientes con A; ocho con B.",
         "accent": COLOR_A,
         "accent_glow": "rgba(52,211,153,.18)",
-        "prompt": "Barras de curación en casos leves: A noventa, B ochenta.",
+        "prompt": "Barras en casos fáciles: A nueve de diez, B ocho de diez.",
     },
     {
-        "title": 'En casos graves,<br><span class="accent">A va por delante.</span>',
-        "eyebrow": "Casos graves",
-        "subtitle": "La ventaja se repite dentro del estrato grave.",
+        "title": 'En casos difíciles,<br><span class="accent">también A.</span>',
+        "eyebrow": "Casos difíciles",
+        "subtitle": "Cinco de cada diez con A; cuatro con B. ¿Por qué pierde al juntar?",
         "accent": "#f5c842",
         "accent_glow": "rgba(245,200,66,.18)",
-        "prompt": "Barras de curación en casos graves: A cincuenta, B cuarenta.",
+        "prompt": "Barras en casos difíciles: A cinco de diez, B cuatro de diez.",
     },
     {
-        "title": 'Al mezclar todo,<br><span class="accent">el total se invierte.</span>',
-        "eyebrow": "El total",
-        "subtitle": "Al juntar estratos con distinto peso, el orden se invierte.",
+        "title": 'El truco:<br><span class="accent">grupos desiguales.</span>',
+        "eyebrow": "El porqué visual",
+        "subtitle": "A recibió casi todo el trabajo difícil; B, casi todo el fácil.",
         "accent": "#fb7185",
         "accent_glow": "rgba(251,113,133,.2)",
-        "prompt": "Total mezclado: B setenta y dos, A cincuenta y ocho.",
+        "prompt": "Bloques proporcionales: A 80 difíciles y 20 fáciles; B al revés.",
+    },
+    {
+        "title": 'Al mezclar todo,<br><span class="accent">B parece ganar.</span>',
+        "eyebrow": "El total",
+        "subtitle": "Compara siempre grupos iguales.",
+        "accent": "#fb7185",
+        "accent_glow": "rgba(251,113,133,.2)",
+        "prompt": "Total mezclado: B setenta y dos por ciento, A cincuenta y ocho.",
     },
 )
 
@@ -744,7 +962,7 @@ def build_scene_html(
         .replace("&", "\\u0026")
     )
     anchors_json = json.dumps(dict(anchors), ensure_ascii=False)
-    scene_labels = ("PRIMERA", "SEGUNDA", "TERCERA", "CUARTA")
+    scene_labels = ("PRIMERA", "SEGUNDA", "TERCERA", "CUARTA", "QUINTA")
     replacements = {
         "%%PAGE_TITLE%%": html.escape(PROJECT_TITLE),
         "%%ACCENT%%": str(meta["accent"]),
@@ -813,8 +1031,15 @@ def _verify_video(path: Path) -> dict[str, Any]:
     duration = float((probe.get("format") or {}).get("duration") or 0.0)
     if duration <= 12.0:
         raise MCPPipelineError(f"duración insuficiente: {duration:.2f}s")
+    video_duration_s = float(video.get("duration") or duration)
+    audio_duration_s = float(audio.get("duration") or duration)
+    av_drift_s = video_duration_s - audio_duration_s
     return {
         "duration_s": round(duration, 3),
+        "video_duration_s": round(video_duration_s, 3),
+        "audio_duration_s": round(audio_duration_s, 3),
+        "av_drift_s": round(av_drift_s, 3),
+        "av_drift_ms": round(av_drift_s * 1000.0, 1),
         "fps": fps,
         "width": video.get("width"),
         "height": video.get("height"),
@@ -952,19 +1177,57 @@ def _copy_deliverable(source: Path) -> None:
     shutil.copy2(source, FINAL_MP4)
 
 
+def _ensure_voice_catalog_seeded(client: MCPClient) -> None:
+    """Siembra (idempotente) el catálogo de voces de sistema si hace falta.
+
+    No elige voces: solo garantiza que el catálogo del sistema exista para
+    que ``configure_video_brief`` resuelva el casting por género/acento. Si
+    el orquestador en proceso no expone el registro, se continúa con el
+    catálogo ya presente en la base.
+    """
+    try:
+        orchestrator = client.server.get_orchestrator()
+        seeded = orchestrator.voice_registry.seed_defaults()
+    except Exception as exc:  # noqa: BLE001 - degradar a catálogo existente
+        print(f"Aviso: no se pudo sembrar el catálogo de voces ({exc}); se usa el actual")
+        return
+    print(f"Catálogo de voces del sistema: {len(seeded)} voces (seed idempotente)")
+
+
 def main() -> int:
     """Ejecuta el pipeline completo y reporta métricas verificables."""
     assert_exact_math()
-    print("Matemática exacta: leves A 90 % B 80 % · graves A 50 % B 40 % · total A 58 % B 72 %")
+    print(
+        "Matemática exacta: fáciles A 18/20 B 64/80 · difíciles A 40/80 B 8/20 "
+        "· total A 58/100 B 72/100"
+    )
     client = MCPClient()
 
+    # 1) Catálogo de figuras vía MCP: verificar las requeridas.
+    catalog = client.call("list_figure_catalog", {})
+    if not isinstance(catalog, list):
+        raise MCPPipelineError(f"list_figure_catalog no devolvió una lista: {catalog!r}")
+    catalog_ids = [
+        str(entry.get("figure_id") or entry.get("id"))
+        for entry in catalog
+        if isinstance(entry, Mapping)
+    ]
+    print(f"Figuras disponibles en catálogo: {catalog_ids}")
+    missing_figures = [fid for fid in REQUIRED_FIGURE_IDS if fid not in catalog_ids]
+    if missing_figures:
+        raise MCPPipelineError(
+            f"faltan figuras requeridas en el catálogo: {missing_figures} "
+            f"(disponibles: {catalog_ids})"
+        )
+    print(f"Figuras seleccionadas para el brief: {list(REQUIRED_FIGURE_IDS)} (verificadas)")
+
+    # El casting lo resuelve configure_video_brief; solo se siembra el
+    # catálogo del sistema si la base no lo trae todavía.
+    _ensure_voice_catalog_seeded(client)
     existing_voices = client.call("list_voices", {"language": "es"})
-    print(f"Voces en catálogo: {len(existing_voices)}")
+    print(f"Voces en catálogo (es): {len(existing_voices)}")
 
-    for voice in VOICES:
-        payload = client.call("register_voice", voice)
-        print(f"Voz lista: {payload.get('voice_id')} ({payload.get('engine')})")
-
+    # 2) Proyecto primero (configure_video_brief exige proyecto existente).
     project = client.call(
         "create_project",
         {
@@ -978,9 +1241,139 @@ def main() -> int:
     )
     print(f"Proyecto listo: {project.get('project_id')} -> {project.get('workspace_dir')}")
 
+    brief_payload = client.call(
+        "configure_video_brief",
+        {
+            "project_id": PROJECT_ID,
+            "voice_mode": "dialogue",
+            "speaker_count": 2,
+            "voice_cast": [
+                {"role": "host", "gender": "female", "accent": "es-MX"},
+                {"role": "experto", "gender": "male", "accent": "es-CO"},
+            ],
+            "script_tone": "divulgativo_dinamico",
+            "visual_style": "graficos_estadisticos",
+            "figure_ids": list(REQUIRED_FIGURE_IDS),
+            "palette": "cientifico_3b1b",
+            "aspect_ratio": "9:16",
+            "target_duration_s": 30,
+            "burn_subtitles": True,
+        },
+    )
+    brief = brief_payload.get("brief") or {}
+    resolved_cast = list(brief_payload.get("resolved_cast") or [])
+    selected_figures = list(brief_payload.get("selected_figures") or [])
+    selected_figure_ids = [
+        str(entry.get("figure_id") or entry.get("id"))
+        for entry in selected_figures
+        if isinstance(entry, Mapping)
+    ]
+    print(f"Brief configurado: figure_ids={brief.get('figure_ids')}")
+    print(f"Figuras resueltas (selected_figures): {selected_figure_ids}")
+    print(f"selected_figures (detalle): {json.dumps(selected_figures, ensure_ascii=False)}")
+    if len(resolved_cast) < 2:
+        raise MCPPipelineError(f"resolved_cast incompleto (<2): {resolved_cast!r}")
+    voice_host = str(resolved_cast[0].get("voice_id") or "")
+    voice_expert = str(resolved_cast[1].get("voice_id") or "")
+    for label, member in (("host", resolved_cast[0]), ("experto", resolved_cast[1])):
+        print(
+            f"Voz resuelta {label}: voice_id={member.get('voice_id')}, "
+            f"gender={member.get('gender')}, accent={member.get('accent')}, "
+            f"engine={member.get('engine')}, name={member.get('name')}"
+        )
+    if not voice_host or not voice_expert:
+        raise MCPPipelineError(f"voces resueltas vacías: host={voice_host!r} experto={voice_expert!r}")
+    if voice_host == voice_expert:
+        raise MCPPipelineError(f"las voces resueltas deben ser distintas: {voice_host!r}")
+    if resolved_cast[0].get("gender") != "female":
+        raise MCPPipelineError(
+            f"la voz host debe ser female, llegó {resolved_cast[0].get('gender')!r}"
+        )
+    if resolved_cast[1].get("gender") != "male":
+        raise MCPPipelineError(
+            f"la voz experto debe ser male, llegó {resolved_cast[1].get('gender')!r}"
+        )
+    print(f"Voces distintas verificadas: host={voice_host} experto={voice_expert}")
+
+    persisted_brief = client.call("get_project_brief", {"project_id": PROJECT_ID})
+    if not isinstance(persisted_brief, Mapping) or not persisted_brief:
+        raise MCPPipelineError(f"get_project_brief no devolvió el brief persistido: {persisted_brief!r}")
+    persisted_voice_ids = [
+        str(spec.get("voice_id") or "")
+        for spec in (persisted_brief.get("voice_cast") or [])
+        if isinstance(spec, Mapping)
+    ]
+    if dict(persisted_brief) == dict(brief):
+        print("get_project_brief: coincide exacto con brief de configure_video_brief")
+    elif list(persisted_brief.get("figure_ids") or []) == list(brief.get("figure_ids") or []) and (
+        not persisted_voice_ids or persisted_voice_ids == [voice_host, voice_expert]
+    ):
+        print(
+            "get_project_brief: coincide figure_ids/voice_cast persistidos "
+            f"con el brief (figure_ids={persisted_brief.get('figure_ids')}, "
+            f"voice_ids={persisted_voice_ids})"
+        )
+    else:
+        raise MCPPipelineError(
+            "get_project_brief no coincide con el brief: "
+            f"persistido figure_ids={persisted_brief.get('figure_ids')} "
+            f"voice_ids={persisted_voice_ids} vs brief figure_ids={brief.get('figure_ids')}"
+        )
+    print(f"Brief persistido: {json.dumps(dict(persisted_brief), ensure_ascii=False)}")
+
+    # 2b) Puerta SF9.2: preparar y auditar el guion de 5 beats, revisarlo y
+    # aprobarlo ANTES de sintetizar audio. Exige claridad aprobada,
+    # score >= 90 y cero jerga sin explicar.
+    script_beats = build_script_beats()
+    review = client.call(
+        "prepare_and_review_script",
+        {
+            "project_id": PROJECT_ID,
+            "beats": script_beats,
+            "script_source": "topic",
+        },
+    )
+    clarity = dict(review.get("clarity_report") or {})
+    print(f"Guion preparado: {len(script_beats)} beats (topic)")
+    print(
+        "Claridad: "
+        f"passed={clarity.get('passed')}, score={clarity.get('score')}/100, "
+        f"jerga_sin_explicar={clarity.get('unexplained_jargon')}, "
+        f"why={clarity.get('has_why_beat')}, "
+        f"total={clarity.get('estimated_total_s')}s, "
+        f"max_cifras_por_beat={clarity.get('max_numbers_in_beat')}"
+    )
+    print(f"Issues de claridad: {clarity.get('issues')}")
+    print(f"Warnings de claridad: {clarity.get('warnings')}")
+    if review.get("approved") not in (False, None):
+        raise MCPPipelineError(f"prepare no debe aprobar el guion: {review.get('approved')!r}")
+    if len((review.get("script_plan") or {}).get("beats") or []) != 5:
+        raise MCPPipelineError("prepare_and_review_script no devolvió los 5 beats")
+    if clarity.get("passed") is not True:
+        raise MCPPipelineError(f"la claridad del guion no pasó: {clarity}")
+    if int(clarity.get("score") or 0) < 90:
+        raise MCPPipelineError(f"score de claridad < 90: {clarity.get('score')}")
+    if clarity.get("unexplained_jargon"):
+        raise MCPPipelineError(f"quedan jergas sin explicar: {clarity.get('unexplained_jargon')}")
+    if clarity.get("issues"):
+        raise MCPPipelineError(f"quedan issues de claridad: {clarity.get('issues')}")
+    print(str(review.get("review_markdown") or "").splitlines()[0])
+    approval = client.call("approve_script", {"project_id": PROJECT_ID})
+    if approval.get("approved") is not True:
+        raise MCPPipelineError(f"approve_script no aprobó el guion: {approval}")
+    persisted_script = client.call("get_project_script", {"project_id": PROJECT_ID})
+    if not isinstance(persisted_script, Mapping) or persisted_script.get("approved") is not True:
+        raise MCPPipelineError(
+            f"get_project_script no confirma la aprobación: {persisted_script!r}"
+        )
+    print("Guion aprobado (approve_script): script_approved=1 confirmado vía get_project_script")
+
+    # 3) Síntesis con las voces dinámicas de resolved_cast.
+    dialogue_lines = build_dialogue_lines(voice_host, voice_expert)
+    print(f"Líneas a sintetizar (voces dinámicas): {[l['voice_id'] for l in dialogue_lines]}")
     synthesis = client.call(
         "synthesize_dialogue",
-        {"project_id": PROJECT_ID, "lines": list(DIALOGUE)},
+        {"project_id": PROJECT_ID, "lines": dialogue_lines},
     )
     total_duration_ms = int(synthesis["total_duration_ms"])
     lines = list(synthesis["lines"])
@@ -993,10 +1386,29 @@ def main() -> int:
         turn_ms = int(line["end_ms"]) - int(line["start_ms"])
         print(f"Turno {index}: {turn_ms} ms ({line.get('speaker_label')})")
 
+    payload_whisper = _whisper_stats_from_payload(words)
+    print(
+        f"Whisper en payload de síntesis: total={payload_whisper['total']}, "
+        f"whisper={payload_whisper['whisper']}, {payload_whisper['pct']:.2f} % "
+        "source=='whisper'"
+    )
+    sqlite_whisper = _whisper_stats_from_sqlite()
+    if sqlite_whisper is None:
+        print(
+            "Whisper: sin SQLite disponible; el % válido es el del payload "
+            f"({payload_whisper['pct']:.2f} %)."
+        )
+
     boundaries = _scene_boundaries(lines, total_duration_ms)
     manifests = build_scene_manifests()
-    validate_simpson_contract(boundaries, manifests)
+    pacing_report = validate_simpson_contract(boundaries, manifests)
     print("SceneManifest + pacing (<= 9000 ms): válidos")
+    for index, (start_ms, end_ms) in enumerate(boundaries):
+        print(f"Pacing escena {index}: {end_ms - start_ms} ms ({start_ms}-{end_ms} ms) válido")
+    try:
+        print(f"Pacing global: {pacing_report.as_dict()}")
+    except Exception:  # noqa: BLE001 - el reporte ya validó; solo es evidencia
+        print(f"Pacing global: valid={pacing_report.valid}")
 
     for scene_index, ((start_ms, end_ms), meta) in enumerate(
         zip(boundaries, SCENE_META, strict=True)
@@ -1028,9 +1440,16 @@ def main() -> int:
             raise MCPPipelineError(
                 f"la escena {scene_index} no validó: {payload.get('validation_errors')}"
             )
+        timing_details = {
+            key: value
+            for key, value in payload.items()
+            if any(token in str(key).lower() for token in ("timing", "claim", "anchor", "pacing"))
+        }
+        if timing_details:
+            print(f"Escena {scene_index + 1} timing/claims del payload: {timing_details}")
         print(
-            f"Escena {scene_index + 1}/4 validada: {start_ms}-{end_ms} ms, "
-            f"anclas={manifest_anchors}"
+            f"Escena {scene_index + 1}/5 validada: {start_ms}-{end_ms} ms, "
+            f"anclas={manifest_anchors} (claves payload: {sorted(payload)})"
         )
 
     print("Renderizando 30 FPS (JPEG q92, 2 workers, ASS quemado)...")
@@ -1074,6 +1493,50 @@ def main() -> int:
         f"{metrics['width']}x{metrics['height']} @ {metrics['fps']:.0f} FPS, "
         f"{metrics['duration_s']:.2f}s, {metrics['size_bytes']} bytes"
     )
+
+    # 6a) Duración exacta por stream (video vs audio) y deriva A/V explícita.
+    print(
+        f"Duración exacta MP4: video={metrics['video_duration_s']:.3f} s, "
+        f"audio={metrics['audio_duration_s']:.3f} s, "
+        f"deriva A/V={metrics['av_drift_s']:+.3f} s ({metrics['av_drift_ms']:+.1f} ms)"
+    )
+    probe_summary = qa.get("probe") or {}
+    if isinstance(probe_summary, Mapping) and (
+        "video_duration_s" in probe_summary or "audio_duration_s" in probe_summary
+    ):
+        print(f"QA probe duraciones: {probe_summary}")
+
+    # 6b) Transcripción del MP4 final (faster-whisper small/int8, es).
+    transcript = _transcribe_final_video(FINAL_MP4)
+
+    print("=== RESUMEN FINAL ===")
+    print(
+        f"Voces resueltas: host={voice_host} "
+        f"({resolved_cast[0].get('gender')}/{resolved_cast[0].get('accent')}/"
+        f"{resolved_cast[0].get('engine')}) · experto={voice_expert} "
+        f"({resolved_cast[1].get('gender')}/{resolved_cast[1].get('accent')}/"
+        f"{resolved_cast[1].get('engine')})"
+    )
+    if sqlite_whisper is not None:
+        print(
+            f"Whisper (SQLite {sqlite_whisper['db_path']}): total={sqlite_whisper['total']}, "
+            f"whisper={sqlite_whisper['whisper']}, {sqlite_whisper['pct']:.2f} %"
+        )
+    print(
+        f"Whisper (payload): total={payload_whisper['total']}, "
+        f"whisper={payload_whisper['whisper']}, {payload_whisper['pct']:.2f} %"
+    )
+    print(
+        f"Render: {rendered_frames} frames en {render_elapsed_s:.3f} s "
+        f"({ms_per_frame:.2f} ms/frame)"
+    )
+    print(f"MP4 final: {FINAL_MP4} ({metrics['size_bytes']} bytes)")
+    print(
+        f"Duración video={metrics['video_duration_s']:.3f} s vs "
+        f"audio={metrics['audio_duration_s']:.3f} s "
+        f"(deriva {metrics['av_drift_ms']:+.1f} ms)"
+    )
+    print(f"Transcripción final: {transcript!r}")
     print(f"Tiempo de render: {render_elapsed_s:.3f} s ({ms_per_frame:.2f} ms/frame)")
     print(f"QA probe: {qa['probe']}")
     print(f"QA pacing: {qa['pacing']}")
