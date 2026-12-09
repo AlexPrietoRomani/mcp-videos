@@ -27,6 +27,15 @@ from mcp_videos.core.models import (
     VoiceProfile,
     validate_scenes_timeline_coverage,
 )
+from mcp_videos.core.script_planner import (
+    BeatRole,
+    ScriptBeat,
+    ScriptPlan,
+    audit_script_clarity,
+    estimate_spoken_duration_s,
+    format_script_for_review,
+    parse_user_script,
+)
 from mcp_videos.core.workspace import WorkspaceManager
 from mcp_videos.db.connection import DatabaseManager
 from mcp_videos.db.repositories import (
@@ -321,6 +330,187 @@ class ProjectOrchestrator:
             return None
         return project.brief
 
+    @staticmethod
+    def _normalize_script_beats(
+        beats: Sequence[object],
+        voice_cast: list[dict[str, Any]] | None,
+    ) -> list[ScriptBeat]:
+        """Normaliza beats estructurados (modelos o mappings) a ``ScriptBeat``."""
+
+        default_speaker = "Narrador"
+        if voice_cast:
+            for spec in voice_cast:
+                role = spec.get("role") or spec.get("speaker_role")
+                if role:
+                    default_speaker = str(role)
+                    break
+        normalized: list[ScriptBeat] = []
+        for index, raw in enumerate(beats):
+            if isinstance(raw, ScriptBeat):
+                beat = raw
+            elif isinstance(raw, Mapping):
+                payload = dict(raw)
+                # Alias tolerados desde clientes MCP/CLI.
+                if "spoken_text" not in payload and "text" in payload:
+                    payload["spoken_text"] = payload.pop("text")
+                if "spoken_text" not in payload and "text_content" in payload:
+                    payload["spoken_text"] = payload.pop("text_content")
+                if "speaker_role" not in payload and "speaker" in payload:
+                    payload["speaker_role"] = payload.pop("speaker")
+                if "speaker_role" not in payload and "speaker_label" in payload:
+                    payload["speaker_role"] = payload.pop("speaker_label")
+                if "figure_id" not in payload and "figure_hint" in payload:
+                    payload["figure_id"] = payload.pop("figure_hint")
+                payload.setdefault("beat_index", index)
+                payload.setdefault("role", BeatRole.CUSTOM.value)
+                payload.setdefault("speaker_role", default_speaker)
+                beat = ScriptBeat.model_validate(payload)
+            else:
+                raise OrchestratorError(
+                    "cada beat debe ser un ScriptBeat o un mapping con spoken_text"
+                )
+            if beat.beat_index != index:
+                beat = beat.model_copy(update={"beat_index": index})
+            if not float(beat.estimated_duration_s or 0.0):
+                beat = beat.model_copy(
+                    update={"estimated_duration_s": estimate_spoken_duration_s(beat.spoken_text)}
+                )
+            normalized.append(beat)
+        return normalized
+
+    def prepare_script_plan(
+        self,
+        project_id: str,
+        *,
+        beats: Sequence[object] | None = None,
+        raw_text: str | None = None,
+        script_source: ScriptSource | str | None = None,
+    ) -> dict[str, Any]:
+        """Prepara, audita y persiste el plan de guion sin aprobarlo (SF9.2).
+
+        La fuente se resuelve: ``script_source`` explícito > brief del proyecto
+        > ``topic``. Con ``beats`` estructurados se normalizan; con
+        ``raw_text`` (o el ``brief.user_script``) se parsea con
+        ``parse_user_script`` usando el ``resolved_cast`` del brief. El plan
+        queda persistido con ``script_approved=False`` y se devuelve junto a
+        su ``clarity_report`` y el storyboard ``review_markdown``.
+        """
+
+        project = self.projects.get_or_raise(project_id)
+        brief = project.brief or {}
+        voice_cast_raw = brief.get("voice_cast") if isinstance(brief, dict) else None
+        voice_cast = (
+            [dict(spec) for spec in voice_cast_raw if isinstance(spec, Mapping)]
+            if isinstance(voice_cast_raw, list)
+            else None
+        )
+
+        if script_source is not None:
+            resolved_source = ScriptSource(script_source)
+        elif isinstance(brief, dict) and brief.get("script_source"):
+            resolved_source = ScriptSource(brief["script_source"])
+        else:
+            resolved_source = ScriptSource.TOPIC
+
+        if beats:
+            script_beats = self._normalize_script_beats(list(beats), voice_cast or [])
+        else:
+            text = raw_text
+            if text is None and isinstance(brief, dict):
+                brief_user_script = brief.get("user_script")
+                text = str(brief_user_script) if brief_user_script else None
+            if not text or not str(text).strip():
+                raise OrchestratorError(
+                    "no hay guion para preparar: entregue beats o raw_text, "
+                    "o configure brief.user_script con configure_video_brief"
+                )
+            parse_mode = (
+                resolved_source
+                if resolved_source is not ScriptSource.TOPIC
+                else ScriptSource.USER_EXACT
+            )
+            script_beats = parse_user_script(
+                str(text),
+                voice_cast=voice_cast,
+                mode=parse_mode,
+            )
+        if not script_beats:
+            raise OrchestratorError("el plan de guion no contiene beats")
+
+        report = audit_script_clarity(script_beats, script_source=resolved_source)
+        plan = ScriptPlan(
+            project_id=project_id,
+            script_source=resolved_source,
+            approved=False,
+            beats=script_beats,
+            clarity_report=report,
+        )
+        self.projects.update_script_plan(project_id, plan, approved=False)
+        return {
+            "project_id": project_id,
+            "script_plan": plan.model_dump(mode="json"),
+            "clarity_report": report.model_dump(mode="json"),
+            "approved": False,
+            "review_markdown": format_script_for_review(plan),
+        }
+
+    def approve_script_plan(
+        self,
+        project_id: str,
+        approved: bool = True,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Marca la puerta de aprobación del guion (SF9.2).
+
+        Exige un plan previo y, para aprobar, un ``clarity_report.passed``;
+        con ``force=True`` se aprueba aun con issues de claridad.
+        """
+
+        project = self.projects.get_or_raise(project_id)
+        if not project.script_json:
+            raise OrchestratorError(
+                "no hay script_plan previo: ejecute prepare_script_plan primero"
+            )
+        try:
+            plan = ScriptPlan.model_validate(project.script or {})
+        except Exception as error:
+            raise OrchestratorError(f"script_plan persistido inválido: {error}") from error
+        if approved and not plan.clarity_report.passed and not force:
+            raise OrchestratorError(
+                "el guion no supera la auditoría de claridad "
+                f"(score {plan.clarity_report.score}); revise el storyboard "
+                "o apruebe con force=True"
+            )
+        updated = plan.model_copy(update={"approved": bool(approved)})
+        self.projects.update_script_plan(project_id, updated, approved=bool(approved))
+        return {
+            "project_id": project_id,
+            "approved": bool(approved),
+            "script_plan": updated.model_dump(mode="json"),
+            "clarity_report": updated.clarity_report.model_dump(mode="json"),
+            "review_markdown": format_script_for_review(updated),
+        }
+
+    def get_script_plan(self, project_id: str) -> dict[str, Any] | None:
+        """Devuelve el plan persistido con su storyboard, o ``None`` si falta."""
+
+        project = self.projects.get(project_id)
+        if project is None or not project.script_json:
+            return None
+        try:
+            plan = ScriptPlan.model_validate(project.script or {})
+        except Exception as error:
+            raise OrchestratorError(f"script_plan persistido inválido: {error}") from error
+        synced = plan.model_copy(update={"approved": bool(project.script_approved)})
+        return {
+            "project_id": project_id,
+            "script_plan": synced.model_dump(mode="json"),
+            "clarity_report": synced.clarity_report.model_dump(mode="json"),
+            "approved": bool(project.script_approved),
+            "review_markdown": format_script_for_review(synced),
+        }
+
     def _voices_for_casting(self) -> list[VoiceProfile]:
         """Devuelve el catálogo de voces, sembrándolo si está completamente vacío."""
 
@@ -570,7 +760,12 @@ class ProjectOrchestrator:
     ) -> dict[str, Any]:
         """Synthesize the multi-voice dialogue and align every word timestamp."""
 
-        self.projects.get_or_raise(project_id)
+        project = self.projects.get_or_raise(project_id)
+        if project.script_json and not project.script_approved:
+            raise OrchestratorError(
+                "el guion debe aprobarse con approve_script antes de sintetizar "
+                "audio: prepare el plan con prepare_script_plan, revíselo y apruebelo"
+            )
         if not turns:
             raise OrchestratorError("la síntesis requiere al menos un turno de diálogo")
         synthesis = self.dialogue_synthesizer.synthesize_project(project_id, turns)

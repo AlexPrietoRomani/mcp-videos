@@ -508,6 +508,109 @@ def brief(
     )
 
 
+@app.command("script")
+def script(
+    project_id: str | None = typer.Argument(None, help="Slug del proyecto."),
+    project_id_opt: str | None = typer.Option(
+        None, "--project-id", help="Slug del proyecto (alias de la posición)."
+    ),
+    from_file: Annotated[
+        Path | None,
+        typer.Option("--from-file", help="Lee el guion del usuario desde un archivo."),
+    ] = None,
+    text: str | None = typer.Option(None, "--text", help="Guion del usuario en línea."),
+    source: str | None = typer.Option(
+        None,
+        "--source",
+        "--script-source",
+        help="Fuente del guion: topic, user_exact o user_polish.",
+    ),
+    approve: bool = typer.Option(
+        False, "--approve", help="Aprueba el guion tras prepararlo (puerta previa al audio)."
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Aprueba con --approve aun si la auditoría de claridad no pasa.",
+    ),
+    show: bool = typer.Option(
+        False, "--show", help="Muestra el plan de guion persistido sin preparar uno nuevo."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emite la respuesta en formato JSON."),
+) -> None:
+    """Prepara/revisa el plan de guion de un proyecto y lo aprueba con --approve (SF9.2)."""
+    target_project_id = project_id or project_id_opt
+    if not target_project_id:
+        _abort(typer.BadParameter("Debe indicar el slug del proyecto."))
+        return
+
+    orchestrator = get_orchestrator()
+    if show:
+        try:
+            stored = orchestrator.get_script_plan(target_project_id)
+        except Exception as error:
+            _abort(error)
+            return
+        payload: dict[str, Any] = (
+            stored
+            if stored is not None
+            else {"project_id": target_project_id, "script_plan": None, "approved": False}
+        )
+        human = (
+            str(stored.get("review_markdown") or "").splitlines()
+            if stored is not None
+            else [f"El proyecto {target_project_id} aún no tiene plan de guion preparado."]
+        )
+        _emit(payload, as_json, human)
+        return
+
+    raw_text: str | None = text
+    if from_file is not None:
+        try:
+            raw_text = from_file.read_text(encoding="utf-8")
+        except OSError as error:
+            _abort(typer.BadParameter(f"no se pudo leer --from-file: {error}"))
+            return
+
+    try:
+        # --approve a secas (sin texto/fuente nuevos) aprueba el plan ya
+        # preparado y persistido en vez de intentar preparar uno nuevo.
+        if approve and raw_text is None and source is None:
+            existing = orchestrator.get_script_plan(target_project_id)
+            if existing is not None:
+                payload = orchestrator.approve_script_plan(
+                    target_project_id, approved=True, force=force
+                )
+            else:
+                payload = orchestrator.prepare_script_plan(target_project_id)
+                payload = orchestrator.approve_script_plan(
+                    target_project_id, approved=True, force=force
+                )
+        else:
+            payload = orchestrator.prepare_script_plan(
+                target_project_id,
+                raw_text=raw_text,
+                script_source=source,
+            )
+            if approve:
+                payload = orchestrator.approve_script_plan(
+                    target_project_id, approved=True, force=force
+                )
+    except Exception as error:
+        _abort(error)
+        return
+
+    report = payload.get("clarity_report") or {}
+    status_line = (
+        f"Guion {'aprobado' if payload.get('approved') else 'preparado (pendiente de aprobación)'}"
+        f" para {payload.get('project_id', target_project_id)}: "
+        f"claridad {'OK' if report.get('passed') else 'REVISAR'} "
+        f"(score {report.get('score')}/100, {report.get('estimated_total_s')}s)."
+    )
+    human = [status_line, *(str(payload.get("review_markdown") or "").splitlines())]
+    _emit(payload, as_json, human)
+
+
 @app.command("register-voice")
 def register_voice(
     voice_id: str = typer.Option(..., "--voice-id", help="Slug canonico de la voz."),

@@ -369,7 +369,10 @@ def audit_script_clarity(
     """Audita claridad pedagógica: duración, cifras, «why» causal y jerga.
 
     En ``user_exact`` el texto literal del usuario pasa aunque acumule
-    warnings (salvo guion vacío); en ``topic`` las reglas son issues.
+    warnings (salvo guion vacío); en ``topic`` las reglas son issues. La
+    duración > ``max_beat_duration_s`` es siempre warning (no bloqueante):
+    el pacing de escenas admite beats largos con cambios visuales anclados
+    a palabras, así que se señala para revisión sin invalidar el guion.
     """
 
     mode = ScriptSource(_normalize_enum(script_source))  # type: ignore[arg-type]
@@ -409,8 +412,9 @@ def audit_script_clarity(
         if duration > max_beat_duration_s:
             fail_or_warn(
                 f"Beat {beat.beat_index}: duración estimada {duration:.1f}s "
-                f"> {max_beat_duration_s:.1f}s sin cambio visual.",
-                be_issue=mode is not ScriptSource.USER_EXACT,
+                f"> {max_beat_duration_s:.1f}s; requiere cambio visual "
+                "anclado a palabras dentro del beat.",
+                be_issue=False,
             )
 
         numbers = _count_numbers(text)
@@ -450,7 +454,7 @@ def audit_script_clarity(
         )
 
     has_text = any((beat.spoken_text or "").strip() for beat in beats)
-    score = max(0, min(100, 100 - 15 * len(issues) - 5 * len(warnings)))
+    score = max(0, min(100, 100 - 15 * len(issues) - 3 * len(warnings)))
     if not has_text:
         score = 0
         passed = False

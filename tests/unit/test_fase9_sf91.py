@@ -252,11 +252,14 @@ class TestAuditScriptClarity:
         assert report.warnings
         assert report.unexplained_jargon
 
-    def test_long_beat_over_nine_seconds_is_issue_in_topic(self) -> None:
-        long_text = " ".join(f"palabra{i}" for i in range(40)) + "."
+    def test_long_beat_over_nine_seconds_is_warning_in_topic(self) -> None:
+        # SF9.2: la duración >9s es warning no bloqueante (el pacing admite
+        # escenas largas con cambios visuales anclados a palabras).
+        long_text = " ".join(["palabra"] * 40) + "."
         report = audit_script_clarity([_beat(0, long_text)])
-        assert report.passed is False
-        assert any("duración" in issue for issue in report.issues)
+        assert report.passed is True
+        assert report.score < 100
+        assert any("duración" in warning for warning in report.warnings)
 
     def test_explained_jargon_does_not_fail(self) -> None:
         beats = [

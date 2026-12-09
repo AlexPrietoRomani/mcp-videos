@@ -18,12 +18,15 @@ import mcp_videos.mcp_server as server
 from mcp_videos.cli import SystemCheckResult
 
 EXPECTED_TOOLS = {
+    "approve_script",
     "audit_project_visuals",
     "configure_video_brief",
     "create_project",
     "get_project_brief",
+    "get_project_script",
     "list_figure_catalog",
     "list_voices",
+    "prepare_and_review_script",
     "register_voice",
     "render_project_video",
     "save_and_validate_scene",

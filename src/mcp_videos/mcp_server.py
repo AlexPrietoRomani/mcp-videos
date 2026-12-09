@@ -188,6 +188,61 @@ def get_project_brief(project_id: str) -> dict[str, Any] | None:
         return _error_payload(error)
 
 
+@mcp.tool()
+def prepare_and_review_script(
+    project_id: str,
+    raw_text: str | None = None,
+    beats: list[dict[str, Any]] | None = None,
+    script_source: str | None = None,
+) -> dict[str, Any]:
+    """Prepara el guion, lo audita y devuelve el storyboard para revisión (SF9.2).
+
+    Acepta ``beats`` estructurados o ``raw_text`` del usuario (o el
+    ``user_script`` del brief); ``script_source`` es ``topic`` (defecto del
+    brief), ``user_exact`` o ``user_polish``. Persiste el plan con
+    ``script_approved=False`` y devuelve ``{project_id, script_plan,
+    clarity_report, approved: False, review_markdown}``.
+    """
+
+    try:
+        return get_orchestrator().prepare_script_plan(
+            project_id,
+            beats=beats,
+            raw_text=raw_text,
+            script_source=script_source,
+        )
+    except Exception as error:
+        return _error_payload(error)
+
+
+@mcp.tool()
+def approve_script(
+    project_id: str,
+    approved: bool = True,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Aprueba (o revoca) el guion preparado antes de sintetizar audio (SF9.2).
+
+    Exige un plan previo y claridad aprobada; con ``force=True`` aprueba aun
+    con issues. Devuelve el plan actualizado y su ``review_markdown``.
+    """
+
+    try:
+        return get_orchestrator().approve_script_plan(project_id, approved=approved, force=force)
+    except Exception as error:
+        return _error_payload(error)
+
+
+@mcp.tool()
+def get_project_script(project_id: str) -> dict[str, Any] | None:
+    """Devuelve el plan de guion persistido y su storyboard, o ``None`` si falta."""
+
+    try:
+        return get_orchestrator().get_script_plan(project_id)
+    except Exception as error:
+        return _error_payload(error)
+
+
 @mcp.prompt()
 def video_production_intake(topic: str = "") -> str:
     """Guía estructurada de intake creativo antes de generar guion o escenas.
@@ -231,9 +286,23 @@ def video_production_intake(topic: str = "") -> str:
         "(`target_duration_s`, defecto 35 s) y el `aspect_ratio` (`9:16` "
         "vertical-short, `16:9`, `1:1` o `4:5`), más `language` y si quiere "
         "subtítulos quemados (`burn_subtitles`).\n"
-        "7. Cierre: presenta un resumen del brief, llama a "
-        "`configure_video_brief(project_id, ...)` con las respuestas y solo "
-        "entonces genera guion y escenas usando el `resolved_cast` devuelto."
+        "7. Fuente del guion (pregunta obligatoria): ¿El usuario trae su "
+        "propio guion (`user_exact` literal o `user_polish` borrador) o quiere "
+        "una propuesta desde el tema (`topic`) para revisarla con "
+        "`prepare_and_review_script` y aprobarla con `approve_script` ANTES de "
+        "sintetizar audio?\n"
+        "   - Si trae su guion, pídeselo literal (o como borrador a pulir), "
+        "configúralo con `script_source='user_exact'|'user_polish'` y "
+        "`user_script` en `configure_video_brief`.\n"
+        "   - Si quiere una propuesta (`topic`), redacta beats claros "
+        "(pocos números por beat, <= 9 s por beat, un beat que explique el "
+        "porqué y nada de jerga sin traducir) y entrégalos estructurados.\n"
+        "8. Cierre: presenta un resumen del brief, llama a "
+        "`configure_video_brief(project_id, ...)` con las respuestas, prepara "
+        "el guion con `prepare_and_review_script(project_id, ...)` y muestra "
+        "su `review_markdown`; solo tras `approve_script(project_id)` "
+        "aprobado sintetiza audio y genera escenas usando el "
+        "`resolved_cast` devuelto."
     )
 
 
@@ -375,15 +444,18 @@ if __name__ == "__main__":
 
 __all__ = [
     "FastMCP",
+    "approve_script",
     "audit_project_visuals",
     "configure_video_brief",
     "create_project",
     "get_orchestrator",
     "get_project_brief",
+    "get_project_script",
     "list_figure_catalog",
     "list_voices",
     "main",
     "mcp",
+    "prepare_and_review_script",
     "register_voice",
     "render_project_video",
     "save_and_validate_scene",
